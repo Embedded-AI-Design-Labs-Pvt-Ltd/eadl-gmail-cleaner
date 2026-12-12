@@ -15,6 +15,12 @@ EADL_PROFIT = Decimal("1.00")
 EADL_LIST = Decimal("2.00")
 EADL_DISCOUNT = Decimal("1.00")
 EADL_PAY = Decimal("1.00")
+SUBSCRIPTION_FEATURES = (
+    "Google space on the next plan, paid to Google on Google's own page",
+    "EADL Services discount of 1.00 USD",
+    "Compressed archive kept with the subscription",
+    "Restore of that compressed copy for days or months",
+)
 
 
 @dataclass(frozen=True)
@@ -64,12 +70,15 @@ def offer_for_quota(limit_bytes: int | None) -> dict:
         "currency": "USD",
         "plans_url": GOOGLE_PLANS_URL,
         "charged": False,
+        "provider": "EADL Services",
+        "subscription_features": list(SUBSCRIPTION_FEATURES),
         "detail": (
             f"Your Google quota matches {current.name} "
             f"({current.storage_gb} GB, ${current.monthly_usd}/mo). "
             f"The next Google plan is {nxt.name}: {nxt.storage_gb} GB at ${nxt.monthly_usd}/mo. "
-            f"EADL lists extra archive space at ${EADL_LIST}, with a ${EADL_DISCOUNT} discount, "
-            f"so this offer is ${EADL_PAY}. That ${EADL_PROFIT} is EADL's profit. "
-            "No card is charged here. Google bills its own plan separately."
+            "Pay Google for that space on Google's page. "
+            f"EADL Services lists its offer at ${EADL_LIST}, with a ${EADL_DISCOUNT} discount, "
+            f"so the EADL price is ${EADL_PAY}. That ${EADL_PROFIT} is EADL's profit. "
+            "This app does not take the Google payment and does not charge a card."
         ),
     }

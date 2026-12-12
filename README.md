@@ -64,3 +64,9 @@ The public Google client id ships with the app. The client secret is not in this
 - `backend/eadl_backend` — API used when a hosted archive is configured
 - `docs/` — guides, security notes, and the screenshots above
 - `tests/` — automated tests with stand-in Google, storage, and billing services
+
+© 2026
+Confidential Embedded AI Design Labs Pvt Ltd
+Author - Muhammad Samiullah
+info@embedailabs.com
+https://www.embedailabs.com

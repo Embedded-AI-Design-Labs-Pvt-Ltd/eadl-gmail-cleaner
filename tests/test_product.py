@@ -447,6 +447,37 @@ def test_space_offer_links_the_google_plan_and_keeps_one_dollar_profit() -> None
     assert offer["eadl_pay"] == "1.00"
     assert offer["eadl_profit"] == "1.00"
     assert offer["charged"] is False
+    assert offer["provider"] == "EADL Services"
+    assert len(offer["subscription_features"]) == 4
+
+
+def test_space_extension_records_the_discount_without_charging(tmp_path: Path) -> None:
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "packaged_public_config.json").write_text(
+        json.dumps({"oauth_client_id": "client", "api_base_url": ""}),
+        encoding="utf-8",
+    )
+    controller = Controller(
+        tmp_path / "data",
+        token_store=MemoryTokenStore(),
+        package_dir=package,
+        scan_root=package,
+        clock=lambda: NOW,
+    )
+    controller.accounts.add("a@gmail.com")
+    view = controller.space_extension("a@gmail.com")
+    assert view["accepted"] is False
+    assert view["charged"] is False
+    assert view["offer"]["google_price"] == "1.99"
+    assert view["offer"]["eadl_discount"] == "1.00"
+    assert view["google_plans_url"].startswith("https://one.google.com/")
+    with pytest.raises(ConfirmationRequired):
+        controller.accept_space_offer("a@gmail.com", confirmed=False)
+    saved = controller.accept_space_offer("a@gmail.com", confirmed=True)
+    assert saved["accepted"] is True
+    assert saved["charged"] is False
+    assert controller.dashboard()["subscription"] == "$1.00 EADL · Google One Basic"
 
 
 def test_one_click_trashes_suggested_mail_without_a_full_scan(tmp_path: Path) -> None:

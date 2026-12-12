@@ -839,6 +839,41 @@ class Controller:
             "charged": False,
         }
 
+    def space_extension(self, email: str | None = None) -> dict:
+        """Google space to pay for, plus the EADL Services discount. Nothing is charged here."""
+        account = self._require_account(email)
+        limit = None
+        try:
+            snap = self.storage_snapshot(account.email)
+            limit = snap.get("total_limit_bytes") if isinstance(snap, dict) else None
+        except Exception:
+            snap = {}
+        offer = offer_for_quota(limit if isinstance(limit, int) else None)
+        saved = self.last_space_offer(account.email)
+        return {
+            "offer": offer,
+            "accepted": bool(saved),
+            "charged": False,
+            "google_plans_url": offer["plans_url"],
+            "storage": snap if isinstance(snap, dict) else {},
+        }
+
+    def accept_space_offer(self, email: str | None = None, *, confirmed: bool) -> dict:
+        """Record the EADL Services discount. Google space is still paid on Google's page."""
+        if not confirmed:
+            raise ConfirmationRequired("The EADL Services discount stays unapplied until you choose Yes.")
+        account = self._require_account(email)
+        offer = dict(self.space_extension(account.email)["offer"])
+        offer["accepted"] = True
+        offer["charged"] = False
+        self._space_offer_path(account.email).write_text(json.dumps(offer, indent=2), encoding="utf-8")
+        self.activity.write(
+            "space_offer",
+            f"EADL Services discount accepted: ${offer['eadl_pay']} after ${offer['eadl_discount']} off. Google space is paid on Google's page.",
+            account=account.email,
+        )
+        return offer
+
     def cloud_subscription(self, email: str) -> dict:
         try:
             return self._cloud(email).subscription()

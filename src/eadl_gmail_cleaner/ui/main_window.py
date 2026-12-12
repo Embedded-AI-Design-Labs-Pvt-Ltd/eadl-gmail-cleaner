@@ -21,6 +21,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QProgressBar,
     QPushButton,
+    QScrollArea,
     QSpinBox,
     QStackedWidget,
     QTableWidget,
@@ -31,7 +32,17 @@ from PySide6.QtWidgets import (
     QFileDialog,
 )
 
-from eadl_gmail_cleaner import __brand__, __company__, __product__, __version__, __website__
+from eadl_gmail_cleaner import (
+    __author__,
+    __brand__,
+    __company__,
+    __confidential__,
+    __copyright__,
+    __email__,
+    __product__,
+    __version__,
+    __website__,
+)
 from eadl_gmail_cleaner.gmail.storage_monitor import GOOGLE_ONE_PLANS_URL
 from eadl_gmail_cleaner.oauth.scopes import GMAIL_ACCESS_REQUIRED, has_gmail_modify
 from eadl_gmail_cleaner.ui.theme import format_bytes
@@ -101,6 +112,15 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(48, 36, 48, 36)
         layout.addWidget(self._title(__product__))
         layout.addWidget(QLabel(f"{__company__}  ·  Version {__version__}"))
+        notice = QLabel(
+            f"{__copyright__}\n"
+            f"{__confidential__} {__company__}\n"
+            f"Author - {__author__}\n"
+            f"{__email__}\n"
+            f"{__website__}"
+        )
+        notice.setObjectName("muted")
+        layout.addWidget(notice)
         intro = QLabel(
             "Clean a Gmail mailbox with Google's own sign-in. Review what will move to Trash, "
             "archive large attachments only when you say so, and keep each mailbox separate."
@@ -242,14 +262,37 @@ class MainWindow(QMainWindow):
         side.addWidget(sub)
         self.nav_group = QButtonGroup(self)
         self.nav_group.setExclusive(True)
+        nav_host = QWidget()
+        nav_layout = QVBoxLayout(nav_host)
+        nav_layout.setContentsMargins(0, 0, 0, 0)
+        nav_layout.setSpacing(2)
         for index, (label, key) in enumerate(NAV):
             button = QPushButton(label)
             button.setObjectName("nav")
             button.setCheckable(True)
             button.clicked.connect(lambda _checked=False, name=key: self._show_feature(name))
             self.nav_group.addButton(button, index)
-            side.addWidget(button)
-        side.addStretch(1)
+            nav_layout.addWidget(button)
+        nav_layout.addStretch(1)
+        nav_host.setStyleSheet("background: #0B1F33;")
+        scroller = QScrollArea()
+        scroller.setWidgetResizable(True)
+        scroller.setFrameShape(QFrame.Shape.NoFrame)
+        scroller.setHorizontalScrollBarPolicy(Qt.ScrollBarPolicy.ScrollBarAlwaysOff)
+        scroller.setStyleSheet("QScrollArea { background: #0B1F33; border: none; }")
+        scroller.setWidget(nav_host)
+        scroller.viewport().setStyleSheet("background: #0B1F33;")
+        side.addWidget(scroller, stretch=1)
+        rights = QLabel(
+            f"{__copyright__}\n"
+            f"{__confidential__}\n"
+            f"{__company__}\n"
+            f"Author - {__author__}\n"
+            f"{__email__}"
+        )
+        rights.setObjectName("brandSub")
+        rights.setWordWrap(True)
+        side.addWidget(rights)
         row.addWidget(sidebar)
         self.feature_stack = QStackedWidget()
         row.addWidget(self.feature_stack, stretch=1)
@@ -1033,35 +1076,85 @@ class MainWindow(QMainWindow):
         self._worker.start()
 
     def _page_billing(self) -> QWidget:
-        page, layout = self._feature("Subscription and billing")
+        page, layout = self._feature("Space extension")
         self.billing_text = QLabel("")
         self.billing_text.setWordWrap(True)
         layout.addWidget(self.billing_text)
+        self.billing_features = QLabel("")
+        self.billing_features.setWordWrap(True)
+        layout.addWidget(self.billing_features)
+        pay = QPushButton("Pay Google for this space")
+        pay.setObjectName("primary")
+        pay.clicked.connect(self._pay_google_space)
+        layout.addWidget(pay, alignment=Qt.AlignmentFlag.AlignLeft)
+        accept = QPushButton("Accept EADL Services discount")
+        accept.setObjectName("secondary")
+        accept.clicked.connect(self._accept_space_offer)
+        layout.addWidget(accept, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addStretch(1)
         return page
 
     def _refresh_billing(self) -> None:
         active = self.controller.active_account()
         if not active:
+            self.billing_text.setText("Connect a Gmail account to see the space extension offer.")
+            self.billing_features.setText("")
             return
+        view = self.controller.space_extension(active["email"])
+        offer = view["offer"]
+        self._space_plans_url = offer["plans_url"]
         sub = self.controller.cloud_subscription(active["email"])
-        if sub.get("available") is False:
-            self.billing_text.setText(sub.get("detail") or "Subscription status is unavailable.")
-            return
+        status = "Accepted" if view["accepted"] else "Not accepted yet"
+        cloud_line = "Cloud archive status is unavailable."
+        if sub.get("available") is not False:
+            cloud_line = (
+                f"Cloud archive: {sub.get('plan_name')} · {format_bytes(sub.get('used_bytes'))} used"
+                f" of {format_bytes(sub.get('allocated_bytes'))} · {sub.get('status')}"
+            )
         self.billing_text.setText(
             "\n".join(
                 [
-                    f"Plan: {sub.get('plan_name')}",
-                    f"Allocated: {format_bytes(sub.get('allocated_bytes'))}",
-                    f"Used: {format_bytes(sub.get('used_bytes'))}",
-                    f"Remaining: {format_bytes(sub.get('remaining_bytes'))}",
-                    f"Amount: {sub.get('amount')} {sub.get('currency')}",
-                    f"Billing period: {sub.get('billing_period') or 'Unavailable'}",
-                    f"Next renewal: {sub.get('renewal_at') or 'Unavailable'}",
-                    f"Payment status: {sub.get('payment_status')}",
-                    f"Subscription status: {sub.get('status')}",
+                    offer["detail"],
+                    "",
+                    f"Pay Google: {offer['next_plan_name']} — {offer['next_storage_gb']} GB at ${offer['google_price']} per month.",
+                    "Google bills that space. Finish the payment on Google's page.",
+                    "",
+                    f"EADL Services list ${offer['eadl_list']}",
+                    f"EADL Services discount ${offer['eadl_discount']}",
+                    f"EADL price ${offer['eadl_pay']}",
+                    f"Discount status: {status}",
+                    cloud_line,
                 ]
             )
+        )
+        features = offer.get("subscription_features") or []
+        self.billing_features.setText("Subscription features\n" + "\n".join(f"• {item}" for item in features))
+
+    def _pay_google_space(self) -> None:
+        QDesktopServices.openUrl(QUrl(getattr(self, "_space_plans_url", None) or GOOGLE_ONE_PLANS_URL))
+
+    def _accept_space_offer(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        answer = QMessageBox.question(
+            self,
+            "EADL Services discount",
+            "Accept the EADL Services discount? Google's storage plan is paid on Google's page. This app does not charge a card.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            offer = self.controller.accept_space_offer(active["email"], confirmed=True)
+        except Exception as exc:
+            QMessageBox.warning(self, "EADL Services discount", str(exc))
+            return
+        self._refresh_billing()
+        self._refresh_dashboard()
+        QMessageBox.information(
+            self,
+            "EADL Services discount",
+            f"Discount accepted. EADL price ${offer['eadl_pay']}. Pay Google for the storage plan on Google's page.",
         )
 
     def _page_activity(self) -> QWidget:
