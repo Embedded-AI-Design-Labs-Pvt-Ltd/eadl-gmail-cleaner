@@ -1,0 +1,18 @@
+{
+  "currency": "USD",
+  "plan_name": "EADL Cloud Archive",
+  "billing_period": "monthly",
+  "period_days": 30,
+  "storage_gb_included": null,
+  "storage_cost_per_gb_month": null,
+  "operation_cost": null,
+  "egress_cost_per_gb": null,
+  "egress_gb_estimate": null,
+  "payment_fee_rate": null,
+  "payment_fee_fixed": null,
+  "tax_rate": null,
+  "support_allocation": null,
+  "target_net_margin": "1.00",
+  "catalog_version": "fill-from-current-gcp-billing",
+  "comment": "An administrator must replace every null with the current GCP, network, tax, and payment-fee figure before this catalog can be published. Do not commit assumed Google Cloud prices."
+}

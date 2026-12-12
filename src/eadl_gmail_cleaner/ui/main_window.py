@@ -1,0 +1,1196 @@
+"""EADL desktop shell. Actions go through the controller; this file does not call Google directly."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from PySide6.QtCore import Qt, QThread, Signal
+from PySide6.QtGui import QDesktopServices, QPixmap
+from PySide6.QtCore import QUrl
+from PySide6.QtWidgets import (
+    QButtonGroup,
+    QCheckBox,
+    QFormLayout,
+    QFrame,
+    QGridLayout,
+    QHBoxLayout,
+    QHeaderView,
+    QLabel,
+    QLineEdit,
+    QMainWindow,
+    QMessageBox,
+    QProgressBar,
+    QPushButton,
+    QSpinBox,
+    QStackedWidget,
+    QTableWidget,
+    QTableWidgetItem,
+    QTextBrowser,
+    QVBoxLayout,
+    QWidget,
+    QFileDialog,
+)
+
+from eadl_gmail_cleaner import __brand__, __company__, __product__, __version__, __website__
+from eadl_gmail_cleaner.gmail.storage_monitor import GOOGLE_ONE_PLANS_URL
+from eadl_gmail_cleaner.oauth.scopes import GMAIL_ACCESS_REQUIRED, has_gmail_modify
+from eadl_gmail_cleaner.ui.theme import format_bytes
+
+NAV = [
+    ("Dashboard", "dashboard"),
+    ("Accounts", "accounts"),
+    ("Scanner", "scanner"),
+    ("Large emails", "large"),
+    ("Attachments", "attachments"),
+    ("Cleanup", "cleanup"),
+    ("Local archive", "local"),
+    ("Cloud archive", "cloud"),
+    ("Restore", "restore"),
+    ("Storage", "storage"),
+    ("Subscription", "billing"),
+    ("Activity", "activity"),
+    ("Settings", "settings"),
+]
+
+
+class _Worker(QThread):
+    ok = Signal(object)
+    err = Signal(str)
+
+    def __init__(self, fn) -> None:
+        super().__init__()
+        self._fn = fn
+
+    def run(self) -> None:
+        try:
+            self.ok.emit(self._fn())
+        except Exception as exc:
+            self.err.emit(str(exc))
+
+
+class MainWindow(QMainWindow):
+    def __init__(self, controller) -> None:
+        super().__init__()
+        self.controller = controller
+        self.setWindowTitle(f"{__brand__} Gmail Cleaner {__version__}")
+        self.resize(1180, 760)
+        self.stack = QStackedWidget()
+        self.setCentralWidget(self.stack)
+        self.pages: dict[str, QWidget] = {}
+        self._build_welcome()
+        self._build_connect()
+        self._build_shell()
+        self._route()
+
+    def _route(self) -> None:
+        if not self.controller.list_accounts():
+            self.stack.setCurrentWidget(self.pages["connect"])
+            return
+        account = self.controller.active_account() or {}
+        if account and not has_gmail_modify(account.get("scopes")):
+            self.email_input.setText(account.get("email") or "")
+            self.connect_error.setText(GMAIL_ACCESS_REQUIRED)
+            self.stack.setCurrentWidget(self.pages["connect"])
+            return
+        self.stack.setCurrentWidget(self.pages["shell"])
+        self._show_feature("dashboard")
+
+    def _build_welcome(self) -> None:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(48, 36, 48, 36)
+        layout.addWidget(self._title(__product__))
+        layout.addWidget(QLabel(f"{__company__}  ·  Version {__version__}"))
+        intro = QLabel(
+            "Clean a Gmail mailbox with Google's own sign-in. Review what will move to Trash, "
+            "archive large attachments only when you say so, and keep each mailbox separate."
+        )
+        intro.setWordWrap(True)
+        layout.addWidget(intro)
+        notice = QTextBrowser()
+        notice.setPlainText(self.controller.privacy_text())
+        layout.addWidget(notice, stretch=1)
+        self.privacy_box = QCheckBox("I have read the privacy notice.")
+        layout.addWidget(self.privacy_box)
+        self.welcome_error = QLabel("")
+        self.welcome_error.setObjectName("error")
+        layout.addWidget(self.welcome_error)
+        button = QPushButton("Continue")
+        button.setObjectName("primary")
+        button.clicked.connect(self._accept_privacy)
+        layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
+        link = QPushButton("embedailabs.com")
+        link.setObjectName("secondary")
+        link.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(__website__)))
+        layout.addWidget(link, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.pages["welcome"] = page
+        self.stack.addWidget(page)
+
+    def _accept_privacy(self) -> None:
+        if not self.privacy_box.isChecked():
+            self.welcome_error.setText("Please accept the privacy notice to continue.")
+            return
+        self.controller.accept_privacy()
+        self._route()
+
+    def _build_connect(self) -> None:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(48, 36, 48, 36)
+        layout.addWidget(self._title("Connect Gmail"))
+        layout.addWidget(self._muted(
+            "Type the Gmail address and continue. Google opens next and asks for the password there. "
+            "EADL does not receive or store that password. Scanning starts as soon as Google returns."
+        ))
+        self.email_input = QLineEdit()
+        self.email_input.setPlaceholderText("name@gmail.com")
+        self.email_input.returnPressed.connect(self._start_connect)
+        layout.addWidget(self.email_input)
+        self.connect_error = QLabel("")
+        self.connect_error.setWordWrap(True)
+        self.connect_error.setObjectName("error")
+        layout.addWidget(self.connect_error)
+        row = QHBoxLayout()
+        self.connect_button = QPushButton("Continue with Google")
+        self.connect_button.setObjectName("primary")
+        self.connect_button.clicked.connect(self._start_connect)
+        row.addWidget(self.connect_button)
+        back = QPushButton("Back")
+        back.setObjectName("secondary")
+        back.clicked.connect(lambda: self.stack.setCurrentWidget(self.pages["shell"] if self.controller.list_accounts() else self.pages["welcome"]))
+        row.addWidget(back)
+        row.addStretch(1)
+        layout.addLayout(row)
+        layout.addStretch(1)
+        self.pages["connect"] = page
+        self.stack.addWidget(page)
+
+    def _start_connect(self) -> None:
+        email = self.email_input.text().strip()
+        if not email:
+            self.connect_error.setText("Enter the Gmail address. Google will ask for the password in the browser.")
+            return
+        if not self.controller.privacy_accepted():
+            self.controller.accept_privacy()
+        status = self.controller.startup_status()
+        if not status.ok:
+            self.connect_error.setText(
+                " ".join(status.problems)
+                or "Google sign-in is not available in this installation yet. Your Gmail password is not used here."
+            )
+            return
+        self.connect_button.setEnabled(False)
+        self.connect_error.setText("Opening Google. Enter the password on Google's page.")
+        self._worker = _Worker(lambda: self.controller.connect_google(email))
+        self._worker.ok.connect(self._connected)
+        self._worker.err.connect(self._connect_failed)
+        self._worker.start()
+
+    def _connected(self, _account) -> None:
+        self.connect_button.setEnabled(True)
+        self.connect_error.setText("")
+        self._route()
+        self._refresh_accounts()
+        self._show_feature("dashboard")
+        self.auto_note.setText("Scanning this Gmail account and moving suggested mail to Trash…")
+        self._worker = _Worker(lambda: self.controller.run_automatic())
+        self._worker.ok.connect(self._automatic_done)
+        self._worker.err.connect(lambda message: self.auto_note.setText(message))
+        self._worker.start()
+
+    def _automatic_done(self, result: dict) -> None:
+        self.auto_note.setText(
+            f"Scanned {result['scanned']} messages. "
+            f"Moved {result.get('trashed_count', 0)} suggested message(s) to Trash "
+            f"({format_bytes(result.get('trashed_bytes', 0))}). "
+            f"Compressed {result['compressed_count']} attachment(s) on this computer "
+            f"({format_bytes(result['compressed_bytes'])}). "
+            f"{self._cloud_sentence(result)} "
+            f"{result['gmail_space']}"
+        )
+        self._refresh_dashboard()
+
+    def _cloud_sentence(self, result: dict) -> str:
+        if int(result.get("uploaded_count") or 0) > 0:
+            return f"Stored {result['uploaded_count']} compressed file(s) in cloud storage under the subscription."
+        if result.get("cloud") == "included":
+            return "Cloud storage is included in the subscription."
+        return "A subscription is required before cloud space is used."
+
+    def _connect_failed(self, message: str) -> None:
+        self.connect_button.setEnabled(True)
+        self.connect_error.setText(message)
+
+    def _build_shell(self) -> None:
+        shell = QWidget()
+        row = QHBoxLayout(shell)
+        row.setContentsMargins(0, 0, 0, 0)
+        row.setSpacing(0)
+        sidebar = QFrame()
+        sidebar.setObjectName("sidebar")
+        sidebar.setFixedWidth(220)
+        side = QVBoxLayout(sidebar)
+        logo = QLabel()
+        logo.setPixmap(self._company_logo(188))
+        side.addWidget(logo)
+        brand = QLabel(__brand__)
+        brand.setObjectName("brand")
+        brand.setWordWrap(True)
+        side.addWidget(brand)
+        sub = QLabel(f"Version {__version__}")
+        sub.setObjectName("brandSub")
+        side.addWidget(sub)
+        self.nav_group = QButtonGroup(self)
+        self.nav_group.setExclusive(True)
+        for index, (label, key) in enumerate(NAV):
+            button = QPushButton(label)
+            button.setObjectName("nav")
+            button.setCheckable(True)
+            button.clicked.connect(lambda _checked=False, name=key: self._show_feature(name))
+            self.nav_group.addButton(button, index)
+            side.addWidget(button)
+        side.addStretch(1)
+        row.addWidget(sidebar)
+        self.feature_stack = QStackedWidget()
+        row.addWidget(self.feature_stack, stretch=1)
+        self.feature_pages = {}
+        builders = [
+            self._page_dashboard,
+            self._page_accounts,
+            self._page_scanner,
+            self._page_large,
+            self._page_attachments,
+            self._page_cleanup,
+            self._page_local,
+            self._page_cloud,
+            self._page_restore,
+            self._page_storage,
+            self._page_billing,
+            self._page_activity,
+            self._page_settings,
+        ]
+        for key, builder in zip((item[1] for item in NAV), builders):
+            widget = builder()
+            self.feature_pages[key] = widget
+            self.feature_stack.addWidget(widget)
+        self.pages["shell"] = shell
+        self.stack.addWidget(shell)
+
+    def _show_feature(self, key: str) -> None:
+        self.stack.setCurrentWidget(self.pages["shell"])
+        self.feature_stack.setCurrentWidget(self.feature_pages[key])
+        index = [item[1] for item in NAV].index(key)
+        button = self.nav_group.button(index)
+        if button:
+            button.setChecked(True)
+        refresh = getattr(self, f"_refresh_{key}", None)
+        if refresh:
+            refresh()
+
+    def _page_dashboard(self) -> QWidget:
+        page, layout = self._feature("Dashboard")
+        layout.insertWidget(0, self._company_banner())
+        self.dash_grid = QGridLayout()
+        layout.addLayout(self.dash_grid)
+        self.dash_cards = {}
+        labels = [
+            ("accounts", "Connected accounts"),
+            ("scanned", "Emails scanned"),
+            ("savings", "Potential cleanup savings"),
+            ("local", "Local archive"),
+            ("cloud", "Cloud archive"),
+            ("gmail", "Gmail storage"),
+            ("plan", "Subscription"),
+        ]
+        for index, (key, title) in enumerate(labels):
+            card, value = self._card(title, "—")
+            self.dash_cards[key] = value
+            self.dash_grid.addWidget(card, index // 3, index % 3)
+        self.auto_note = QLabel(
+            "One click moves spam, promotions, social, and forums mail to Trash, "
+            "keeps a copy on this computer and in the demo cloud, and applies an EADL space offer linked to your Google plan. "
+            "Starred, important, primary, purchases, and updates stay. Nothing is permanently deleted, and no card is charged."
+        )
+        self.auto_note.setWordWrap(True)
+        layout.addWidget(self.auto_note)
+        clean = QPushButton("One click")
+        clean.setObjectName("primary")
+        clean.clicked.connect(self._one_click)
+        layout.addWidget(clean, alignment=Qt.AlignmentFlag.AlignLeft)
+        free = QPushButton("Free Gmail space")
+        free.setObjectName("secondary")
+        free.clicked.connect(self._free_gmail_space)
+        layout.addWidget(free, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch(1)
+        return page
+
+    def _refresh_dashboard(self) -> None:
+        data = self.controller.dashboard()
+        self.dash_cards["accounts"].setText(str(data["accounts"]))
+        self.dash_cards["scanned"].setText(f"{int(data['scanned']):,}")
+        savings = format_bytes(data["potential_savings_bytes"])
+        if data.get("potential_savings_estimated"):
+            savings = f"~{savings}"
+        self.dash_cards["savings"].setText(savings)
+        self.dash_cards["local"].setText(format_bytes(data["local_archive_bytes"]))
+        cloud = data["cloud_archive"]
+        if isinstance(cloud, str) and cloud.isdigit():
+            cloud = format_bytes(int(cloud))
+        self.dash_cards["cloud"].setText(str(cloud))
+        self.dash_cards["gmail"].setText(self._gmail_storage_text(data))
+        self.dash_cards["plan"].setText(str(data["subscription"])[:180])
+
+    def _gmail_storage_text(self, data: dict) -> str:
+        used = data.get("gmail_used_bytes")
+        limit = data.get("gmail_limit_bytes")
+        messages = data.get("gmail_messages")
+        if used is not None and limit:
+            return f"{format_bytes(used)} of {format_bytes(limit)}"
+        if used is not None:
+            return format_bytes(used)
+        if messages:
+            return f"{int(messages):,} messages"
+        return "Scan to view"
+
+    def _one_click(self) -> None:
+        account = self.controller.active_account()
+        if not account:
+            self.auto_note.setText("Connect a Gmail account first. Google asks for the password in the browser.")
+            return
+        if not has_gmail_modify(account.get("scopes")):
+            self.email_input.setText(account.get("email") or "")
+            self.connect_error.setText(GMAIL_ACCESS_REQUIRED)
+            self.stack.setCurrentWidget(self.pages["connect"])
+            return
+        answer = QMessageBox.question(
+            self,
+            "One click",
+            "Move up to 40 spam, promotions, social, and forums messages to Trash, "
+            "keep a copy on this computer and in the demo cloud, and apply the EADL space offer. "
+            "Starred, important, primary, purchases, and updates stay. "
+            "Nothing is permanently deleted, and no card is charged.\n\nContinue?",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.auto_note.setText("Cleaning suggested mail, saving copies, and preparing the space offer…")
+        self._worker = _Worker(lambda: self.controller.one_click(confirmed=True))
+        self._worker.ok.connect(self._one_click_done)
+        self._worker.err.connect(lambda message: self.auto_note.setText(message))
+        self._worker.start()
+
+    def _one_click_done(self, result: dict) -> None:
+        offer = result.get("offer") or {}
+        text = (
+            f"Moved {result.get('trashed_count', 0)} suggested message(s) to Trash. "
+            f"New files on this computer: {result.get('archived_now', 0)}. "
+            f"Copied into the demo cloud: {result.get('cloud_copied', 0)}. "
+            f"{offer.get('detail', '')}"
+        )
+        self.auto_note.setText(text)
+        self._refresh_dashboard()
+        QMessageBox.information(self, "One click", text)
+
+    def _run_automatic_clean(self) -> None:
+        account = self.controller.active_account()
+        if not account:
+            self.auto_note.setText("Connect a Gmail account first. Google asks for the password in the browser.")
+            return
+        if not has_gmail_modify(account.get("scopes")):
+            self.email_input.setText(account.get("email") or "")
+            self.connect_error.setText(GMAIL_ACCESS_REQUIRED)
+            self.stack.setCurrentWidget(self.pages["connect"])
+            return
+        self.auto_note.setText("Scanning and moving suggested mail to Trash…")
+        self._worker = _Worker(lambda: self.controller.run_automatic())
+        self._worker.ok.connect(self._automatic_done)
+        self._worker.err.connect(lambda message: self.auto_note.setText(message))
+        self._worker.start()
+
+    def _free_gmail_space(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Free Gmail space",
+            "Move the archived messages to Gmail Trash? The compressed copies stay on this computer. Nothing is permanently deleted.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            result = self.controller.free_gmail_space(confirmed=True)
+        except Exception as exc:
+            QMessageBox.warning(self, "Free Gmail space", str(exc))
+            return
+        QMessageBox.information(self, "Free Gmail space", f"Moved {len(result['trashed'])} message(s) to Trash.")
+
+    def _page_accounts(self) -> QWidget:
+        page, layout = self._feature("Gmail accounts")
+        layout.addWidget(self._muted("Up to 10 accounts. Each scan, token, and archive stays with that account."))
+        self.account_table = self._table(["Email", "Status", "Last scan"])
+        layout.addWidget(self.account_table)
+        row = QHBoxLayout()
+        for label, slot in (
+            ("Add Gmail account", self._add_account),
+            ("Switch to selected", self._switch_selected),
+            ("Reconnect selected", self._reconnect_selected),
+            ("Remove selected", self._remove_selected),
+        ):
+            button = QPushButton(label)
+            button.setObjectName("secondary" if label != "Add Gmail account" else "primary")
+            button.clicked.connect(slot)
+            row.addWidget(button)
+        layout.addLayout(row)
+        return page
+
+    def _refresh_accounts(self) -> None:
+        if not hasattr(self, "account_table"):
+            return
+        rows = self.controller.list_accounts()
+        self._fill(self.account_table, [[item["email"], item["status"], item.get("last_scan_at") or ""] for item in rows])
+
+    def _selected_email(self) -> str | None:
+        row = self.account_table.currentRow()
+        if row < 0:
+            return self.controller.dashboard().get("active_email")
+        item = self.account_table.item(row, 0)
+        return item.text() if item else None
+
+    def _add_account(self) -> None:
+        self.stack.setCurrentWidget(self.pages["connect"])
+
+    def _switch_selected(self) -> None:
+        email = self._selected_email()
+        if email:
+            self.controller.switch_account(email)
+            self._refresh_accounts()
+
+    def _reconnect_selected(self) -> None:
+        email = self._selected_email()
+        if not email:
+            return
+        self.email_input.setText(email)
+        self.stack.setCurrentWidget(self.pages["connect"])
+
+    def _remove_selected(self) -> None:
+        email = self._selected_email()
+        if not email:
+            return
+        answer = QMessageBox.question(self, "Remove account", f"Remove {email} from this device? Its saved sign-in token will be deleted.")
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self.controller.remove_account(email)
+        self._refresh_accounts()
+        self._route()
+
+    def _page_scanner(self) -> QWidget:
+        page, layout = self._feature("Email category scanner")
+        self.scan_progress = QProgressBar()
+        self.scan_status = QLabel("Scan has not been started.")
+        self.scan_status.setWordWrap(True)
+        self._scan_running = False
+        self._scan_overview = None
+        layout.addWidget(self.scan_status)
+        layout.addWidget(self.scan_progress)
+        self.scan_table = self._scanner_table(["Category", "Messages", "Size"])
+        layout.addWidget(self.scan_table)
+        self.filter_table = self._scanner_table(["Filter", "Messages", "Size"])
+        layout.addWidget(self.filter_table)
+        button = QPushButton("Scan active account")
+        button.setObjectName("primary")
+        button.clicked.connect(self._run_scan)
+        layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
+        return page
+
+    def _refresh_scanner(self) -> None:
+        if self._scan_running:
+            return
+        active = self.controller.active_account()
+        if not active:
+            return
+        saved = self.controller.last_overview(active["email"])
+        if saved:
+            self._scan_overview = saved
+            self._paint_scan(saved)
+            return
+        report = self.controller.last_report(active["email"])
+        if report is not None:
+            data = report.to_dict()
+            data["sizes_measured"] = True
+            data["note"] = (
+                f"{data['scanned']} messages · {format_bytes(data['total_bytes'])} · "
+                f"{data['attachment_count']} attachments · {len(data['errors'])} errors"
+            )
+            self._paint_scan(data)
+            return
+        if not self._scan_running:
+            self._run_scan()
+
+    def _paint_scan(self, data: dict) -> None:
+        self.scan_status.setText(data.get("note") or f"{data.get('scanned', 0)} messages")
+
+        def size_cell(stat: dict) -> str:
+            if stat.get("bytes") is None:
+                return "Not available"
+            text = format_bytes(stat["bytes"])
+            if stat.get("estimated"):
+                return f"~{text}"
+            return text
+
+        self._fill(
+            self.scan_table,
+            [[name, f"{int(stat['count']):,}", size_cell(stat)] for name, stat in data["categories"].items()],
+        )
+        self._fill(
+            self.filter_table,
+            [[name, f"{int(stat['count']):,}", size_cell(stat)] for name, stat in data["filters"].items()],
+        )
+
+    def _run_scan(self, *, open_dashboard: bool = False) -> None:
+        if self._scan_running:
+            return
+        self._scan_running = True
+        self.scan_status.setText("Reading Gmail labels…")
+        self.scan_progress.setRange(0, 0)
+
+        def finished(result: dict) -> None:
+            self._scan_running = False
+            self._scan_overview = result
+            self.scan_progress.setRange(0, 1)
+            self.scan_progress.setValue(1)
+            self._paint_scan(result)
+            if open_dashboard:
+                self._show_feature("dashboard")
+
+        def failed(message: str) -> None:
+            self._scan_running = False
+            self.scan_progress.setRange(0, 1)
+            self.scan_progress.setValue(0)
+            self.scan_status.setText(message)
+
+        self._worker = _Worker(lambda: self.controller.category_overview())
+        self._worker.ok.connect(finished)
+        self._worker.err.connect(failed)
+        self._worker.start()
+
+    def _page_large(self) -> QWidget:
+        page, layout = self._feature("Large emails")
+        layout.addWidget(self._muted("Nothing here is cleaned automatically. Select messages, then review them on the Cleanup screen."))
+        self.large_status = QLabel("Large emails have not been loaded.")
+        self.large_status.setWordWrap(True)
+        self._large_rows = None
+        self._large_running = False
+        layout.addWidget(self.large_status)
+        self.large_table = self._table(["", "Sender", "Subject", "Date", "Size", "Id"])
+        layout.addWidget(self.large_table)
+        row = QHBoxLayout()
+        select = QPushButton("Select all")
+        select.setObjectName("secondary")
+        select.clicked.connect(lambda: self._set_checks(self.large_table, True))
+        clear = QPushButton("Clear")
+        clear.setObjectName("secondary")
+        clear.clicked.connect(lambda: self._set_checks(self.large_table, False))
+        exclude = QPushButton("Exclude selected")
+        exclude.setObjectName("secondary")
+        exclude.clicked.connect(self._exclude_large)
+        review = QPushButton("Review selected for Trash")
+        review.setObjectName("primary")
+        review.clicked.connect(lambda: self._load_cleanup(self._checked_ids(self.large_table, 5)))
+        for button in (select, clear, exclude, review):
+            row.addWidget(button)
+        layout.addLayout(row)
+        return page
+
+    def _refresh_large(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        if self._large_rows is not None:
+            self._paint_large(self._large_rows)
+            return
+        if self._large_running:
+            return
+        self._large_running = True
+        minimum = format_bytes(self.controller.settings.large_message_bytes)
+        self.large_status.setText(f"Looking up emails larger than {minimum}…")
+        email = active["email"]
+
+        def finished(rows: list) -> None:
+            self._large_running = False
+            self._large_rows = rows
+            self._paint_large(rows)
+
+        def failed(message: str) -> None:
+            self._large_running = False
+            self.large_status.setText(message)
+
+        self._large_worker = _Worker(lambda: self.controller.fetch_large_messages(email))
+        self._large_worker.ok.connect(finished)
+        self._large_worker.err.connect(failed)
+        self._large_worker.start()
+
+    def _paint_large(self, rows: list[dict]) -> None:
+        minimum = format_bytes(self.controller.settings.large_message_bytes)
+        if rows:
+            self.large_status.setText(f"{len(rows)} email(s) larger than {minimum}.")
+        else:
+            self.large_status.setText(f"No emails larger than {minimum} were found outside Trash.")
+        painted = [["", item["sender"], item["subject"], item.get("date") or "", format_bytes(item["size_bytes"]), item["id"]] for item in rows]
+        self._fill(self.large_table, painted, check_column=0)
+
+    def _exclude_large(self) -> None:
+        active = self.controller.active_account()
+        ids = self._checked_ids(self.large_table, 5)
+        if active and ids:
+            self.controller.exclude_messages(active["email"], ids)
+            self._refresh_large()
+
+    def _page_attachments(self) -> QWidget:
+        page, layout = self._feature("Large attachments")
+        self.attach_banner = QLabel("")
+        self.attach_banner.setWordWrap(True)
+        self._attachment_payload = None
+        self._attachment_running = False
+        layout.addWidget(self.attach_banner)
+        self.attach_table = self._table(["", "File", "Size", "Sender", "Subject", "Date", "Id"])
+        layout.addWidget(self.attach_table)
+        button = QPushButton("Archive selected locally")
+        button.setObjectName("primary")
+        button.clicked.connect(self._archive_selected_local)
+        layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
+        return page
+
+    def _refresh_attachments(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        if self._attachment_payload is not None:
+            self._paint_attachments(self._attachment_payload)
+            return
+        if self._attachment_running:
+            return
+        self._attachment_running = True
+        minimum = format_bytes(self.controller.settings.large_attachment_bytes)
+        self.attach_banner.setText(f"Looking up attachments larger than {minimum}…")
+        email = active["email"]
+
+        def finished(payload: dict) -> None:
+            self._attachment_running = False
+            self._attachment_payload = payload
+            self._paint_attachments(payload)
+
+        def failed(message: str) -> None:
+            self._attachment_running = False
+            self.attach_banner.setText(message)
+
+        self._attachment_worker = _Worker(lambda: self.controller.fetch_attachment_candidates(email))
+        self._attachment_worker.ok.connect(finished)
+        self._attachment_worker.err.connect(failed)
+        self._attachment_worker.start()
+
+    def _paint_attachments(self, payload: dict) -> None:
+        minimum = format_bytes(self.controller.settings.large_attachment_bytes)
+        rows = []
+        for item in payload["attachments"]:
+            rows.append(["", item["filename"], format_bytes(item["size_bytes"]), item["sender"], item["subject"], item.get("date") or "", item["message_id"]])
+        if rows:
+            self.attach_banner.setText(
+                f"{len(rows)} attachment(s) larger than {minimum}. Estimated size {format_bytes(payload['estimated_bytes'])}."
+            )
+        else:
+            self.attach_banner.setText(f"No matching attachments larger than {minimum} were found outside Trash.")
+        self._fill(self.attach_table, rows, check_column=0)
+        self._attachment_rows = payload["attachments"]
+
+    def _archive_selected_local(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        selected = []
+        for row, item in enumerate(getattr(self, "_attachment_rows", [])):
+            box = self.attach_table.cellWidget(row, 0)
+            if isinstance(box, QCheckBox) and box.isChecked():
+                selected.append(item)
+        if not selected:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Local archive",
+            f"Save {len(selected)} attachment(s) on this device? Gmail messages will stay where they are.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            self.controller.archive_local(active["email"], selected, confirmed=True)
+        except Exception as exc:
+            QMessageBox.warning(self, "Archive", str(exc))
+            return
+        QMessageBox.information(self, "Archive", "The local archive was verified. The Gmail messages were not moved.")
+
+    def _page_cleanup(self) -> QWidget:
+        page, layout = self._feature("Cleanup confirmation")
+        layout.addWidget(self._muted("Approved messages move to Gmail Trash. They are not permanently deleted."))
+        self.cleanup_summary = QLabel("Loading a cleanup preview…")
+        self.cleanup_summary.setWordWrap(True)
+        self._cleanup_running = False
+        layout.addWidget(self.cleanup_summary)
+        self.cleanup_table = self._table(["", "Sender", "Subject", "Date", "Size", "Id"])
+        layout.addWidget(self.cleanup_table, stretch=1)
+        row = QHBoxLayout()
+        for category in ("suggested", "spam", "promotions", "social", "forums"):
+            button = QPushButton(category.title())
+            button.setObjectName("secondary")
+            button.clicked.connect(lambda _checked=False, name=category: self._load_category(None if name == "suggested" else name))
+            row.addWidget(button)
+        layout.addLayout(row)
+        trash = QPushButton("Move selected to Trash")
+        trash.setObjectName("primary")
+        trash.clicked.connect(self._confirm_trash)
+        layout.addWidget(trash, alignment=Qt.AlignmentFlag.AlignLeft)
+        return page
+
+    def _refresh_cleanup(self) -> None:
+        self._load_category(None)
+
+    def _load_category(self, category: str | None) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        if self._cleanup_running:
+            return
+        self._cleanup_running = True
+        label = category or "suggested"
+        self.cleanup_summary.setText(f"Loading {label} mail…")
+        email = active["email"]
+
+        def finished(messages: list) -> None:
+            self._cleanup_running = False
+            self._show_cleanup_rows(messages)
+            if not messages:
+                self.cleanup_summary.setText(f"No {label} messages were found for cleanup.")
+
+        def failed(message: str) -> None:
+            self._cleanup_running = False
+            self.cleanup_summary.setText(message)
+
+        self._cleanup_worker = _Worker(lambda: self.controller.fetch_cleanup_messages(email, category))
+        self._cleanup_worker.ok.connect(finished)
+        self._cleanup_worker.err.connect(failed)
+        self._cleanup_worker.start()
+
+    def _load_cleanup(self, message_ids: list[str]) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        indexed = self.controller.indexed_messages(active["email"])
+        messages = [indexed[item] for item in message_ids if item in indexed]
+        self._show_cleanup_rows(messages)
+        self._show_feature("cleanup")
+
+    def _show_cleanup_rows(self, messages: list[dict]) -> None:
+        rows = [["", item["sender"], item["subject"], item.get("date") or "", format_bytes(item["size_bytes"]), item["id"]] for item in messages]
+        self._fill(self.cleanup_table, rows, check_column=0)
+        self._set_checks(self.cleanup_table, True)
+        total = sum(int(item["size_bytes"]) for item in messages)
+        self.cleanup_summary.setText(f"{len(messages)} message(s), {format_bytes(total)}. Starred and important mail is not preselected by the savings figure, but anything you check here will be included.")
+
+    def _confirm_trash(self) -> None:
+        active = self.controller.active_account()
+        ids = self._checked_ids(self.cleanup_table, 5)
+        if not active or not ids:
+            return
+        try:
+            preview = self.controller.cleanup_preview(active["email"], ids)
+        except Exception as exc:
+            QMessageBox.warning(self, "Cleanup", str(exc))
+            return
+        answer = QMessageBox.question(
+            self,
+            "Move to Trash",
+            f"Move {preview['count']} message(s) ({format_bytes(preview['bytes'])}) to Gmail Trash?\n\n"
+            "This does not permanently delete them. Choose Yes only if this summary is correct.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            result = self.controller.cleanup(active["email"], ids, confirmed=True)
+        except Exception as exc:
+            QMessageBox.warning(self, "Cleanup", str(exc))
+            return
+        QMessageBox.information(self, "Cleanup", f"Moved {len(result['trashed'])} message(s) to Trash. Nothing was permanently deleted.")
+
+    def _page_local(self) -> QWidget:
+        page, layout = self._feature("Local archive")
+        self.local_status = QLabel("Local archives saved on this computer.")
+        self.local_status.setWordWrap(True)
+        layout.addWidget(self.local_status)
+        save = QPushButton("Save largest attachment on this computer")
+        save.setObjectName("primary")
+        save.clicked.connect(self._save_largest_local)
+        layout.addWidget(save, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.local_table = self._table(["File", "Size", "Verified", "Restored", "Id"])
+        layout.addWidget(self.local_table, stretch=1)
+        return page
+
+    def _refresh_local(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        rows = [
+            [item["original_filename"], format_bytes(item["stored_size"]), str(item["verified"]), str(item["restored"]), item["id"]]
+            for item in self.controller.list_local_archives(active["email"])
+        ]
+        if rows:
+            self.local_status.setText(f"{len(rows)} file(s) saved on this computer. Gmail was not changed.")
+        else:
+            self.local_status.setText("No files are saved on this computer yet. Save the largest attachment to review one here.")
+        self._fill(self.local_table, rows)
+
+    def _save_largest_local(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        self.local_status.setText("Saving the largest attachment on this computer…")
+        email = active["email"]
+
+        def job() -> dict:
+            payload = self.controller.fetch_attachment_candidates(email)
+            items = payload.get("attachments") or []
+            if not items:
+                return {"entries": []}
+            return self.controller.archive_local(email, [items[0]], confirmed=True)
+
+        def finished(result: dict) -> None:
+            count = len(result.get("entries") or [])
+            self.local_status.setText(
+                f"Saved {count} file(s) on this computer. Gmail was not changed."
+                if count
+                else "No attachment large enough to save was found."
+            )
+            self._refresh_local()
+
+        self._local_worker = _Worker(job)
+        self._local_worker.ok.connect(finished)
+        self._local_worker.err.connect(lambda message: self.local_status.setText(message))
+        self._local_worker.start()
+
+    def _page_cloud(self) -> QWidget:
+        page, layout = self._feature("Cloud archive")
+        self.cloud_text = QLabel("Cloud storage is optional and stays separate from Google One.")
+        self.cloud_text.setWordWrap(True)
+        layout.addWidget(self.cloud_text)
+        self.cloud_consent = QCheckBox("I agree to the displayed price, billing period, capacity, and renewal.")
+        layout.addWidget(self.cloud_consent)
+        self.cloud_pay = QPushButton("Continue to payment")
+        self.cloud_pay.setObjectName("primary")
+        self.cloud_pay.clicked.connect(self._checkout)
+        layout.addWidget(self.cloud_pay, alignment=Qt.AlignmentFlag.AlignLeft)
+        copy = QPushButton("Copy local archives into the demo trial")
+        copy.setObjectName("secondary")
+        copy.clicked.connect(self._copy_local_to_cloud)
+        layout.addWidget(copy, alignment=Qt.AlignmentFlag.AlignLeft)
+        self.cloud_table = self._table(["File", "Size", "Verified", "Id"])
+        layout.addWidget(self.cloud_table, stretch=1)
+        return page
+
+    def _refresh_cloud(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        try:
+            quote = self.controller.cloud_quote(active["email"])
+            self._quote = quote
+            trial = quote.get("billing_period") == "trial"
+            self.cloud_text.setText(
+                f"{quote['plan_name']}: {quote['total']} {quote['currency']} for {quote['storage_gb']} GB. "
+                f"{quote.get('consent_text', '')}"
+            )
+            self.cloud_consent.setVisible(not trial)
+            self.cloud_pay.setVisible(not trial)
+        except Exception as exc:
+            self._quote = None
+            self.cloud_text.setText(str(exc))
+            self.cloud_consent.setVisible(False)
+            self.cloud_pay.setVisible(False)
+        objects = self.controller.cloud_archives(active["email"])
+        self._fill(
+            self.cloud_table,
+            [[item.get("filename") or "", format_bytes(item.get("size_bytes")), str(item.get("verified")), item.get("id") or ""] for item in objects],
+        )
+
+    def _copy_local_to_cloud(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        self.cloud_text.setText("Copying local archives into the demo trial…")
+        email = active["email"]
+
+        def finished(result: dict) -> None:
+            count = len(result.get("objects") or [])
+            self.cloud_text.setText(f"Copied {count} file(s) into the demo trial. No card was charged.")
+            self._refresh_cloud()
+
+        self._cloud_worker = _Worker(lambda: self.controller.copy_local_archives_to_cloud(email, confirmed=True))
+        self._cloud_worker.ok.connect(finished)
+        self._cloud_worker.err.connect(lambda message: self.cloud_text.setText(message))
+        self._cloud_worker.start()
+
+    def _checkout(self) -> None:
+        active = self.controller.active_account()
+        if not active or not getattr(self, "_quote", None):
+            return
+        if not self.cloud_consent.isChecked():
+            QMessageBox.warning(self, "Payment", "Tick the consent box to continue. You have not been charged.")
+            return
+        try:
+            result = self.controller.cloud_checkout(active["email"], self._quote["quote_id"], consent=True)
+        except Exception as exc:
+            QMessageBox.warning(self, "Payment", str(exc))
+            return
+        QMessageBox.information(self, "Payment", str(result))
+
+    def _page_restore(self) -> QWidget:
+        page, layout = self._feature("Restore center")
+        note = QLabel(self.controller.restore_limitation())
+        note.setWordWrap(True)
+        layout.addWidget(note)
+        self.restore_table = self._table(["File", "Checksum", "Id"])
+        layout.addWidget(self.restore_table)
+        button = QPushButton("Restore selected file")
+        button.setObjectName("primary")
+        button.clicked.connect(self._restore_selected)
+        layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
+        return page
+
+    def _refresh_restore(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        rows = [[item["original_filename"], item["sha256"], item["id"]] for item in self.controller.list_local_archives(active["email"])]
+        self._fill(self.restore_table, rows)
+
+    def _restore_selected(self) -> None:
+        active = self.controller.active_account()
+        row = self.restore_table.currentRow()
+        if not active or row < 0:
+            return
+        archive_id = self.restore_table.item(row, 2).text()
+        dest = QFileDialog.getExistingDirectory(self, "Choose a restore folder")
+        if not dest:
+            return
+        try:
+            result = self.controller.restore_local(active["email"], archive_id, Path(dest))
+        except Exception as exc:
+            QMessageBox.warning(self, "Restore", str(exc))
+            return
+        QMessageBox.information(self, "Restore", f"Restored to {result['path']}\n\n{result['limitation']}")
+
+    def _page_storage(self) -> QWidget:
+        page, layout = self._feature("Google account storage")
+        self.storage_text = QLabel("")
+        self.storage_text.setWordWrap(True)
+        layout.addWidget(self.storage_text)
+        link = QPushButton("Google One plans")
+        link.setObjectName("secondary")
+        link.clicked.connect(lambda: QDesktopServices.openUrl(QUrl(GOOGLE_ONE_PLANS_URL)))
+        layout.addWidget(link, alignment=Qt.AlignmentFlag.AlignLeft)
+        allow = QPushButton("Allow Google storage access")
+        allow.setObjectName("primary")
+        allow.clicked.connect(self._grant_storage)
+        layout.addWidget(allow, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch(1)
+        return page
+
+    def _refresh_storage(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        try:
+            snap = self.controller.storage_snapshot(active["email"])
+        except Exception as exc:
+            self.storage_text.setText(str(exc))
+            return
+        lines = [
+            f"Total Google account storage used: {format_bytes(snap['total_used_bytes'])} of {format_bytes(snap['total_limit_bytes'])}",
+            f"Usage percent: {snap['usage_percent'] if snap['usage_percent'] is not None else 'Unavailable'}",
+            f"Google Drive: {format_bytes(snap['drive_used_bytes'])}",
+            f"Drive trash: {format_bytes(snap['drive_trash_bytes'])}",
+            f"Gmail: {snap['unavailable'].get('gmail', 'Unavailable')}",
+            f"Photos: {snap['unavailable'].get('photos', 'Unavailable')}",
+            snap["quota_note"],
+        ]
+        self.storage_text.setText("\n\n".join(lines))
+
+    def _grant_storage(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        self.email_input.setText(active["email"])
+        self.connect_error.setText("Google will ask for the additional storage permission.")
+        self._worker = _Worker(lambda: self.controller.connect_google(active["email"], purpose="storage"))
+        self._worker.ok.connect(lambda _result: self._refresh_storage())
+        self._worker.err.connect(lambda message: self.storage_text.setText(message))
+        self._worker.start()
+
+    def _page_billing(self) -> QWidget:
+        page, layout = self._feature("Subscription and billing")
+        self.billing_text = QLabel("")
+        self.billing_text.setWordWrap(True)
+        layout.addWidget(self.billing_text)
+        layout.addStretch(1)
+        return page
+
+    def _refresh_billing(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        sub = self.controller.cloud_subscription(active["email"])
+        if sub.get("available") is False:
+            self.billing_text.setText(sub.get("detail") or "Subscription status is unavailable.")
+            return
+        self.billing_text.setText(
+            "\n".join(
+                [
+                    f"Plan: {sub.get('plan_name')}",
+                    f"Allocated: {format_bytes(sub.get('allocated_bytes'))}",
+                    f"Used: {format_bytes(sub.get('used_bytes'))}",
+                    f"Remaining: {format_bytes(sub.get('remaining_bytes'))}",
+                    f"Amount: {sub.get('amount')} {sub.get('currency')}",
+                    f"Billing period: {sub.get('billing_period') or 'Unavailable'}",
+                    f"Next renewal: {sub.get('renewal_at') or 'Unavailable'}",
+                    f"Payment status: {sub.get('payment_status')}",
+                    f"Subscription status: {sub.get('status')}",
+                ]
+            )
+        )
+
+    def _page_activity(self) -> QWidget:
+        page, layout = self._feature("Activity history")
+        self.activity_table = self._table(["Time", "Account", "Action", "Detail"])
+        layout.addWidget(self.activity_table)
+        return page
+
+    def _refresh_activity(self) -> None:
+        rows = [[item["ts"], item.get("account") or "", item["action"], item["detail"]] for item in self.controller.activity_feed()]
+        self._fill(self.activity_table, rows)
+
+    def _page_settings(self) -> QWidget:
+        page, layout = self._feature("Settings and privacy")
+        form = QFormLayout()
+        self.threshold_gb = QSpinBox()
+        self.threshold_gb.setRange(1, 1000)
+        self.threshold_gb.setValue(1)
+        self.threshold_gb.setSuffix(" GB")
+        form.addRow("Cloud-archive notice threshold", self.threshold_gb)
+        self.retention_days = QSpinBox()
+        self.retention_days.setRange(1, 3650)
+        self.retention_days.setValue(30)
+        form.addRow("Cloud retention after closure (days)", self.retention_days)
+        layout.addLayout(form)
+        save = QPushButton("Save settings")
+        save.setObjectName("primary")
+        save.clicked.connect(self._save_settings)
+        layout.addWidget(save, alignment=Qt.AlignmentFlag.AlignLeft)
+        browser = QTextBrowser()
+        browser.setPlainText(self.controller.privacy_text())
+        layout.addWidget(browser)
+        return page
+
+    def _refresh_settings(self) -> None:
+        settings = self.controller.settings_view()
+        self.threshold_gb.setValue(max(1, int(settings["threshold_bytes"] / 1_000_000_000)))
+        self.retention_days.setValue(int(settings["retention_days"]))
+
+    def _save_settings(self) -> None:
+        self.controller.update_settings(
+            threshold_bytes=self.threshold_gb.value() * 1_000_000_000,
+            retention_days=self.retention_days.value(),
+        )
+        QMessageBox.information(self, "Settings", "Settings saved on this device.")
+
+    def _feature(self, title: str) -> tuple[QWidget, QVBoxLayout]:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(24, 20, 24, 20)
+        layout.addWidget(self._title(title))
+        return page, layout
+
+    def _title(self, text: str) -> QLabel:
+        label = QLabel(text)
+        label.setObjectName("title")
+        return label
+
+    def _muted(self, text: str) -> QLabel:
+        label = QLabel(text)
+        label.setObjectName("muted")
+        label.setWordWrap(True)
+        return label
+
+    def _card(self, title: str, value: str) -> tuple[QFrame, QLabel]:
+        frame = QFrame()
+        frame.setObjectName("card")
+        layout = QVBoxLayout(frame)
+        caption = QLabel(title)
+        caption.setObjectName("muted")
+        shown = QLabel(value)
+        shown.setWordWrap(True)
+        layout.addWidget(caption)
+        layout.addWidget(shown)
+        return frame, shown
+
+    def _company_logo(self, width: int) -> QPixmap:
+        path = Path(__file__).resolve().parents[1] / "resources" / "company_logo.png"
+        pixmap = QPixmap(str(path))
+        if pixmap.isNull():
+            return pixmap
+        return pixmap.scaledToWidth(width, Qt.TransformationMode.SmoothTransformation)
+
+    def _company_banner(self) -> QWidget:
+        name = QLabel("EADL MAIL CLEANER AUTOMATIC")
+        name.setObjectName("title")
+        return name
+
+    def _scanner_table(self, headers: list[str]) -> QTableWidget:
+        table = self._table(headers)
+        header = table.horizontalHeader()
+        header.setStretchLastSection(False)
+        header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
+        header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
+        header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
+        table.setColumnWidth(1, 130)
+        table.setColumnWidth(2, 220)
+        header.setMinimumSectionSize(90)
+        table.setTextElideMode(Qt.TextElideMode.ElideNone)
+        return table
+
+    def _table(self, headers: list[str]) -> QTableWidget:
+        table = QTableWidget(0, len(headers))
+        table.setHorizontalHeaderLabels(headers)
+        table.setSelectionBehavior(QTableWidget.SelectionBehavior.SelectRows)
+        table.horizontalHeader().setStretchLastSection(True)
+        return table
+
+    def _fill(self, table: QTableWidget, rows: list[list[str]], check_column: int | None = None) -> None:
+        table.setRowCount(len(rows))
+        for r, row in enumerate(rows):
+            for c, value in enumerate(row):
+                if c == check_column:
+                    box = QCheckBox()
+                    table.setCellWidget(r, c, box)
+                else:
+                    table.setItem(r, c, QTableWidgetItem(str(value)))
+
+    def _set_checks(self, table: QTableWidget, checked: bool) -> None:
+        for row in range(table.rowCount()):
+            widget = table.cellWidget(row, 0)
+            if isinstance(widget, QCheckBox):
+                widget.setChecked(checked)
+
+    def _checked_ids(self, table: QTableWidget, id_column: int) -> list[str]:
+        ids = []
+        for row in range(table.rowCount()):
+            widget = table.cellWidget(row, 0)
+            item = table.item(row, id_column)
+            if isinstance(widget, QCheckBox) and widget.isChecked() and item:
+                ids.append(item.text())
+        return ids

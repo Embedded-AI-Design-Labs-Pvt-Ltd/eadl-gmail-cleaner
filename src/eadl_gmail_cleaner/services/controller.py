@@ -1,0 +1,952 @@
+"""Desktop application controller. The UI calls this; it does not invent cloud results."""
+
+from __future__ import annotations
+
+import json
+import time
+from datetime import datetime, timezone
+from pathlib import Path
+
+from eadl_gmail_cleaner.accounts.manager import Account, AccountManager, normalize_email
+from eadl_gmail_cleaner.billing.google_offer import offer_for_quota
+from eadl_gmail_cleaner.archive.checksum import maybe_decompress
+from eadl_gmail_cleaner.archive.local_store import LocalArchive
+from eadl_gmail_cleaner.config.paths import account_storage_dir, ensure_dir
+from eadl_gmail_cleaner.config.settings import (
+    UserSettings,
+    evaluate_startup,
+    load_user_settings,
+    save_user_settings,
+)
+from eadl_gmail_cleaner.errors import ConfirmationRequired, IsolationError, NeedsReconnect
+from eadl_gmail_cleaner.gmail.attachments import attachment_search_query, estimate_cloud_bytes, matching_attachments
+from eadl_gmail_cleaner.gmail.classifier import overview_from_labels
+from eadl_gmail_cleaner.gmail.cleanup import execute_trash, preview_cleanup
+from eadl_gmail_cleaner.gmail.models import ScanReport
+from eadl_gmail_cleaner.gmail.paging import collect_message_ids
+from eadl_gmail_cleaner.gmail.parse import decode_attachment_data, parse_gmail_message
+from eadl_gmail_cleaner.gmail.scanner import scan_mailbox
+from eadl_gmail_cleaner.gmail.storage_monitor import snapshot_from_drive_about, threshold_notice
+from eadl_gmail_cleaner.oauth.flow import (
+    LoopbackServer,
+    build_authorization_url,
+    exchange_code,
+    open_browser,
+    refresh_tokens,
+)
+from eadl_gmail_cleaner.oauth.pkce import generate_pkce, generate_state
+from eadl_gmail_cleaner.oauth.scopes import GMAIL_ACCESS_REQUIRED, has_gmail_modify, scopes_for
+from eadl_gmail_cleaner.security.token_store import KeyringTokenStore, MemoryTokenStore
+from eadl_gmail_cleaner.services.activity import ActivityLog
+from eadl_gmail_cleaner.services.cloud_api import CloudApi
+from eadl_gmail_cleaner.services.demo_cloud import DemoCloud
+
+RESTORE_LIMITATION = (
+    "Gmail does not let a third-party app put a message back with its original message id. "
+    "Labels and thread placement can differ after a restore. "
+    "Attachment restore writes the verified file to a folder you choose. "
+    "Putting the original message back into Gmail requires the separate gmail.insert permission, "
+    "which is requested only if you choose email restore. The default sign-in does not include it."
+)
+
+
+class Controller:
+    def __init__(
+        self,
+        root: Path,
+        *,
+        token_store=None,
+        gmail_factory=None,
+        package_dir: Path | None = None,
+        scan_root: Path | None = None,
+        transport=None,
+        opener=None,
+        clock=None,
+    ) -> None:
+        self.root = ensure_dir(root)
+        self.package_dir = package_dir
+        self.scan_root = scan_root
+        self.transport = transport
+        self.opener = opener
+        self.clock = clock or (lambda: datetime.now(timezone.utc))
+        self.tokens = token_store if token_store is not None else KeyringTokenStore()
+        self.gmail_factory = gmail_factory
+        self.accounts = AccountManager(self.root / "accounts.json")
+        self.settings = load_user_settings(self.root / "settings.json")
+        self.activity = ActivityLog(self.root / "activity.jsonl")
+        self.last_automatic: dict | None = None
+        self._listed_messages: dict[str, dict[str, dict]] = {}
+        self._large_message_cache: dict[str, list[dict]] = {}
+        self._attachment_cache: dict[str, dict] = {}
+        self._startup = evaluate_startup(package_dir, scan_root=scan_root if scan_root is not None else package_dir)
+
+    def now(self) -> datetime:
+        return self.clock()
+
+    def startup_status(self):
+        self._startup = evaluate_startup(self.package_dir, scan_root=self.scan_root if self.scan_root is not None else self.package_dir)
+        return self._startup
+
+    def privacy_accepted(self) -> bool:
+        return bool(self.settings.privacy_accepted_at)
+
+    def accept_privacy(self) -> None:
+        self.settings.privacy_accepted_at = self.now().isoformat()
+        self._save_settings()
+        self.activity.write("privacy_accepted", "The privacy notice was accepted.")
+
+    def settings_view(self) -> dict:
+        return self.settings.to_dict()
+
+    def update_settings(self, **changes) -> dict:
+        data = self.settings.to_dict()
+        data.update(changes)
+        self.settings = UserSettings.from_dict(data)
+        self._save_settings()
+        self.activity.write("settings_updated", "Settings were updated.")
+        return self.settings.to_dict()
+
+    def _save_settings(self) -> None:
+        if self.accounts.active_email:
+            self.settings.active_email = self.accounts.active_email
+        save_user_settings(self.root / "settings.json", self.settings)
+
+    def list_accounts(self) -> list[dict]:
+        return [account.to_dict() for account in self.accounts.list_accounts()]
+
+    def active_account(self) -> dict | None:
+        if not self.accounts.active_email:
+            return None
+        return self.accounts.get(self.accounts.active_email).to_dict()
+
+    def switch_account(self, email: str) -> dict:
+        account = self.accounts.switch(email)
+        self._save_settings()
+        self.activity.write("account_switched", "The active mailbox changed.", account=account.email)
+        return account.to_dict()
+
+    def remove_account(self, email: str) -> None:
+        key = self.accounts.remove(email)
+        self.tokens.delete(key)
+        self.activity.write("account_removed", "The account and its saved sign-in token were removed from this device.", account=key)
+        self._save_settings()
+
+    def connect_google(self, email: str, purpose: str = "connect", timeout: float = 180) -> dict:
+        status = self.startup_status()
+        status.raise_if_blocked()
+        hint = normalize_email(email)
+        verifier, challenge = generate_pkce()
+        state = generate_state()
+        scopes = scopes_for(purpose)
+        server = LoopbackServer(state)
+        server.start()
+        try:
+            url = build_authorization_url(
+                client_id=status.oauth_client_id,
+                redirect_uri=server.redirect_uri,
+                state=state,
+                code_challenge=challenge,
+                scopes=scopes,
+                login_hint=hint,
+            )
+            open_browser(url, self.opener)
+            code = server.wait(timeout)
+            token = exchange_code(
+                api_base_url=status.api_base_url,
+                code=code,
+                code_verifier=verifier,
+                redirect_uri=server.redirect_uri,
+                client_id=status.oauth_client_id,
+                transport=self.transport,
+            )
+        finally:
+            server.close()
+        if token["email"] != hint:
+            raise IsolationError(
+                "Google signed in a different account than the address you entered. That mailbox was not connected."
+            )
+        if not has_gmail_modify(token.get("scopes")):
+            raise NeedsReconnect(GMAIL_ACCESS_REQUIRED)
+        self.tokens.save(hint, token)
+        account = self.accounts.add(
+            hint,
+            connected_at=self.now().isoformat(),
+            scopes=token.get("scopes") or scopes,
+        )
+        self.activity.write("account_connected", "Google sign-in completed. The password was not collected.", account=hint)
+        self._save_settings()
+        return account.to_dict()
+
+    def reconnect(self, email: str) -> dict:
+        return self.connect_google(email, purpose="connect")
+
+    def _require_account(self, email: str | None) -> Account:
+        key = email or self.accounts.active_email
+        if not key:
+            raise NeedsReconnect("Connect a Gmail account to continue.")
+        return self.accounts.get(key)
+
+    def _token(self, email: str) -> dict:
+        payload = self.tokens.load(email)
+        if not payload:
+            self.accounts.mark(email, status="needs_reconnect")
+            raise NeedsReconnect("This account needs to be reconnected.")
+        expires_at = int(payload.get("expires_at") or 0)
+        if expires_at <= int(self.now().timestamp()) + 60:
+            status = self.startup_status()
+            status.raise_if_blocked()
+            try:
+                payload = refresh_tokens(
+                    api_base_url=status.api_base_url,
+                    refresh_token=payload.get("refresh_token") or "",
+                    client_id=status.oauth_client_id,
+                    transport=self.transport,
+                )
+            except NeedsReconnect:
+                self.accounts.mark(email, status="needs_reconnect")
+                self.activity.write("token_expired", "Google access expired. Reconnect is required.", account=email, level="warning")
+                raise
+            self.tokens.save(email, payload)
+            self.accounts.mark(email, status="connected")
+        return payload
+
+    def _api(self, email: str):
+        payload = self._token(email)
+        if self.gmail_factory:
+            return self.gmail_factory(email, payload)
+        if not has_gmail_modify(payload.get("scopes")):
+            raise NeedsReconnect(GMAIL_ACCESS_REQUIRED)
+        from eadl_gmail_cleaner.gmail.google_client import GoogleGmailService
+
+        return GoogleGmailService(payload["access_token"])
+
+    def _account_dir(self, email: str) -> Path:
+        return ensure_dir(account_storage_dir(self.root, email))
+
+    def _report_path(self, email: str) -> Path:
+        return self._account_dir(email) / "scan.json"
+
+    def _overview_path(self, email: str) -> Path:
+        return self._account_dir(email) / "overview.json"
+
+    def last_overview(self, email: str | None = None) -> dict | None:
+        account = self._require_account(email)
+        path = self._overview_path(account.email)
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+
+    def _exclusion_path(self, email: str) -> Path:
+        return self._account_dir(email) / "exclusions.json"
+
+    def exclusions(self, email: str) -> set[str]:
+        path = self._exclusion_path(email)
+        if not path.exists():
+            return set()
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return set(data.get("message_ids") or [])
+
+    def _remember_messages(self, email: str, messages: list[dict]) -> None:
+        bucket = self._listed_messages.setdefault(email, {})
+        for item in messages:
+            if item.get("id"):
+                bucket[str(item["id"])] = item
+
+    def indexed_messages(self, email: str) -> dict[str, dict]:
+        found = dict(self._listed_messages.get(email, {}))
+        report = self.last_report(email)
+        if report:
+            for item in report.messages:
+                found.setdefault(item.id, item.to_dict())
+        return found
+
+    def _known_message_ids(self, email: str) -> set[str]:
+        return set(self.indexed_messages(email))
+
+    def exclude_messages(self, email: str, message_ids: list[str]) -> None:
+        account = self._require_account(email)
+        known = self._known_message_ids(account.email)
+        if not known:
+            raise NeedsReconnect("Look up this mailbox before excluding messages.")
+        if not set(message_ids) <= known:
+            raise IsolationError("One or more messages are not in this account's list.")
+        current = self.exclusions(account.email)
+        current.update(message_ids)
+        path = self._exclusion_path(account.email)
+        path.write_text(json.dumps({"message_ids": sorted(current)}, indent=2), encoding="utf-8")
+        self.activity.write("messages_excluded", f"{len(message_ids)} message(s) will be left out of bulk cleanup.", account=account.email)
+
+    def last_report(self, email: str | None = None) -> ScanReport | None:
+        account = self._require_account(email)
+        path = self._report_path(account.email)
+        if not path.exists():
+            return None
+        return ScanReport.from_dict(json.loads(path.read_text(encoding="utf-8")))
+
+    def scan(self, email: str | None = None, *, full: bool = False, progress=None) -> dict:
+        account = self._require_account(email)
+        api = self._api(account.email)
+        previous = None if full else self.last_report(account.email)
+        report = scan_mailbox(
+            api,
+            account_email=account.email,
+            now=self.now(),
+            previous=previous,
+            full=full or previous is None,
+            large_message_bytes=self.settings.large_message_bytes,
+            large_attachment_bytes=self.settings.large_attachment_bytes,
+            progress=progress,
+        )
+        self._report_path(account.email).write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+        self.accounts.mark(account.email, history_id=report.history_id, last_scan_at=report.scanned_at, status="connected")
+        self.activity.write(
+            "scan_completed",
+            f"Scanned {report.scanned} message(s). Errors: {len(report.errors)}.",
+            account=account.email,
+        )
+        return report.to_dict()
+
+    def _measured_sizes(self, api, ids: list[str]) -> tuple[int, int]:
+        measured = 0
+        sample_count = 0
+        for start in range(0, len(ids), 50):
+            if start:
+                time.sleep(0.4)
+            raw = api.get_messages(ids[start : start + 50], message_format="minimal")
+            measured += sum(int(item.get("sizeEstimate") or 0) for item in raw)
+            sample_count += len(raw)
+        return measured, sample_count
+
+    def _fill_visible_sizes(self, api, overview: dict) -> None:
+        """Total sizeEstimate for rows small enough to read without a full mailbox download."""
+        if not hasattr(api, "list_messages") or not hasattr(api, "get_messages"):
+            return
+        queries = {
+            "categories": {
+                "trash": "in:trash",
+                "spam": "in:spam",
+                "purchases": "category:purchases",
+                "forums": "category:forums",
+                "social": "category:social",
+                "updates": "category:updates",
+                "promotions": "category:promotions",
+                "primary": "category:primary",
+            },
+            "filters": {
+                "unread": "is:unread",
+                "read": "-is:unread",
+            },
+        }
+        for section, by_name in queries.items():
+            for name, stat in (overview.get(section) or {}).items():
+                count = int(stat.get("count") or 0)
+                stat["estimated"] = False
+                if count == 0:
+                    stat["bytes"] = 0
+                    continue
+                query = by_name.get(name)
+                if not query:
+                    continue
+                sample_limit = count if count <= 500 else 100
+                try:
+                    ids = collect_message_ids(
+                        lambda q, token, page, service=api: service.list_messages(q, token, page),
+                        query=query,
+                        limit=sample_limit,
+                    )
+                    measured, sample_count = self._measured_sizes(api, ids)
+                except Exception:
+                    continue
+                if sample_count == 0:
+                    stat["bytes"] = 0
+                    continue
+                if count > 500:
+                    stat["bytes"] = int(measured * count / sample_count)
+                    stat["estimated"] = True
+                else:
+                    stat["bytes"] = measured
+        suggested = ("spam", "promotions", "social", "forums")
+        overview["potential_savings_bytes"] = sum(
+            int((overview.get("categories") or {}).get(name, {}).get("bytes") or 0) for name in suggested
+        )
+        overview["potential_savings_estimated"] = any(
+            (overview.get("categories") or {}).get(name, {}).get("estimated") for name in suggested
+        )
+
+    def category_overview(self, email: str | None = None) -> dict:
+        """Show Gmail's own category counts without downloading every message."""
+        account = self._require_account(email)
+        api = self._api(account.email)
+        if not hasattr(api, "label_counts"):
+            raise NeedsReconnect("Gmail label counts are unavailable for this account. Reconnect and allow Gmail access.")
+        raw = api.label_counts()
+        overview = overview_from_labels(raw.get("profile") or {}, raw.get("labels") or {})
+        self._fill_visible_sizes(api, overview)
+        self._overview_path(account.email).write_text(json.dumps(overview, indent=2), encoding="utf-8")
+        self.activity.write("category_overview", overview["note"], account=account.email)
+        return overview
+
+    def run_automatic(self, email: str | None = None) -> dict:
+        """Scan, move suggested mail to Trash, then compress large attachments locally."""
+        from eadl_gmail_cleaner.gmail.classifier import is_suggested_cleanup
+
+        report = self.scan(email)
+        account = self._require_account(email)
+        scanned = self.last_report(account.email)
+        excluded = self.exclusions(account.email)
+        cleanup_ids = [
+            item.id
+            for item in (scanned.messages if scanned else [])
+            if is_suggested_cleanup(item) and item.id not in excluded
+        ]
+        trashed: list[str] = []
+        if cleanup_ids:
+            trashed = self.cleanup(account.email, cleanup_ids, confirmed=True)["trashed"]
+        trashed_ids = set(trashed)
+        trashed_bytes = sum(item.size_bytes for item in (scanned.messages if scanned else []) if item.id in trashed_ids)
+        candidates = self.attachment_candidates(account.email)["attachments"]
+        archived: list[dict] = []
+        if candidates:
+            archived = self.archive_local(account.email, candidates, confirmed=True)["entries"]
+        subscription = self.cloud_subscription(account.email)
+        uploaded = 0
+        if subscription.get("status") == "active":
+            cloud = "included"
+            if archived:
+                try:
+                    uploaded = self._upload_compressed(account.email, archived)
+                except Exception:
+                    cloud = "subscription_required"
+                    uploaded = 0
+        else:
+            cloud = "subscription_required"
+        result = {
+            "scanned": report["scanned"],
+            "trashed_count": len(trashed),
+            "trashed_bytes": trashed_bytes,
+            "compressed_count": len(archived),
+            "compressed_bytes": sum(int(item.get("stored_size") or 0) for item in archived),
+            "original_bytes": sum(int(item.get("original_size") or 0) for item in archived),
+            "uploaded_count": uploaded,
+            "cloud": cloud,
+            "gmail_space": (
+                "Spam, promotions, social, and forums mail was moved to Gmail Trash when it was not starred or important. "
+                "Primary, purchases, updates, starred, and important mail stayed in the mailbox. "
+                "Nothing was permanently deleted. "
+                "Compressed copies stay on this computer. "
+                "This does not add Google One storage, and mail in Trash can still count for up to 30 days."
+            ),
+        }
+        self.last_automatic = result
+        self.activity.write(
+            "automatic_cleanup",
+            f"Moved {result['trashed_count']} suggested message(s) to Trash. Compressed {result['compressed_count']} attachment(s). Cloud: {cloud}.",
+            account=account.email,
+        )
+        return result
+
+    def _upload_compressed(self, email: str, entries: list[dict]) -> int:
+        archive = LocalArchive(self._account_dir(email))
+        items = []
+        for entry in entries:
+            blob = (archive.files / f"{entry['id']}.bin").read_bytes()
+            name = entry.get("original_filename") or "attachment"
+            if entry.get("compressed") and not name.endswith(".gz"):
+                name = f"{name}.gz"
+            items.append(
+                {
+                    "filename": name,
+                    "mime_type": "application/gzip" if entry.get("compressed") else (entry.get("mime_type") or "application/octet-stream"),
+                    "data": blob,
+                    "message_id": entry["message_id"],
+                }
+            )
+        finished = self.cloud_upload(email, items, confirmed=True)
+        return len(finished["objects"])
+
+    def free_gmail_space(self, email: str | None = None, *, confirmed: bool) -> dict:
+        account = self._require_account(email)
+        message_ids = sorted({item["message_id"] for item in self.list_local_archives(account.email) if item.get("verified")})
+        if not message_ids:
+            return {"trashed": [], "action": "trash"}
+        return self.cleanup(account.email, message_ids, confirmed=confirmed, archive_required_ids=message_ids)
+
+    def category_messages(self, email: str, category: str) -> list[dict]:
+        report = self.last_report(email)
+        if report is None:
+            return []
+        return [item.to_dict() for item in report.messages if item.primary_category == category]
+
+    def fetch_cleanup_messages(self, email: str | None = None, category: str | None = None) -> list[dict]:
+        """A short cleanup list from Gmail search. A full mailbox download is not required."""
+        account = self._require_account(email)
+        if category:
+            saved = self.category_messages(account.email, category)
+            if saved:
+                self._remember_messages(account.email, saved)
+                return saved
+        queries = {
+            "spam": "in:spam -is:starred -is:important",
+            "promotions": "category:promotions -is:starred -is:important -in:trash",
+            "social": "category:social -is:starred -is:important -in:trash",
+            "forums": "category:forums -is:starred -is:important -in:trash",
+            "updates": "category:updates -is:starred -is:important -in:trash",
+            "purchases": "category:purchases -is:starred -is:important -in:trash",
+            "primary": "category:primary -is:starred -is:important -in:trash",
+        }
+        query = queries.get(category or "", "(in:spam OR category:promotions OR category:social OR category:forums) -is:starred -is:important -in:trash")
+        api = self._api(account.email)
+        ids = collect_message_ids(api.list_messages, query=query, max_results=50, limit=40)
+        raws = api.get_messages(ids, message_format="metadata", metadata_headers=["Subject", "From", "Date"])
+        rows = [
+            parse_gmail_message(
+                raw,
+                now=self.now(),
+                large_message_bytes=self.settings.large_message_bytes,
+                large_attachment_bytes=self.settings.large_attachment_bytes,
+            ).to_dict()
+            for raw in raws
+        ]
+        self._remember_messages(account.email, rows)
+        return rows
+
+    def fetch_large_messages(self, email: str | None = None) -> list[dict]:
+        """Emails at or above the large-message setting, without scanning the whole mailbox."""
+        account = self._require_account(email)
+        cached = self._large_message_cache.get(account.email)
+        if cached is not None:
+            return cached
+        report = self.last_report(account.email)
+        if report and any("large_message" in item.flags for item in report.messages):
+            rows = self.large_messages(account.email)
+            self._remember_messages(account.email, rows)
+            self._large_message_cache[account.email] = rows
+            return rows
+        minimum = self.settings.large_message_bytes
+        api = self._api(account.email)
+        ids = collect_message_ids(
+            api.list_messages,
+            query=f"larger:{minimum} -in:trash",
+            max_results=500,
+            limit=500,
+        )
+        raws = api.get_messages(ids, message_format="metadata", metadata_headers=["Subject", "From", "Date"])
+        rows = []
+        for raw in raws:
+            view = parse_gmail_message(
+                raw,
+                now=self.now(),
+                large_message_bytes=minimum,
+                large_attachment_bytes=self.settings.large_attachment_bytes,
+            )
+            if view.size_bytes >= minimum:
+                rows.append(view.to_dict())
+        rows.sort(key=lambda item: item["size_bytes"], reverse=True)
+        self._remember_messages(account.email, rows)
+        self._large_message_cache[account.email] = rows
+        return rows
+
+    def fetch_attachment_candidates(self, email: str | None = None) -> dict:
+        """Matching attachment types at or above the large-attachment setting."""
+        account = self._require_account(email)
+        cached = self._attachment_cache.get(account.email)
+        if cached is not None:
+            return cached
+        report = self.last_report(account.email)
+        if report and report.messages:
+            payload = self.attachment_candidates(account.email)
+            self._attachment_cache[account.email] = payload
+            return payload
+        minimum = self.settings.large_attachment_bytes
+        api = self._api(account.email)
+        ids = collect_message_ids(
+            api.list_messages,
+            query=attachment_search_query(self.settings.attachment_extensions, minimum),
+            max_results=100,
+            limit=200,
+        )
+        raws = api.get_messages(ids, message_format="full")
+        messages = []
+        for raw in raws:
+            view = parse_gmail_message(
+                raw,
+                now=self.now(),
+                large_message_bytes=self.settings.large_message_bytes,
+                large_attachment_bytes=minimum,
+            )
+            messages.append(view.to_dict())
+        self._remember_messages(account.email, messages)
+        rows = [
+            item
+            for item in matching_attachments(
+                messages,
+                extensions=self.settings.attachment_extensions,
+                excluded_message_ids=self.exclusions(account.email),
+            )
+            if int(item.get("size_bytes") or 0) >= minimum
+        ]
+        payload = {"attachments": rows, "estimated_bytes": estimate_cloud_bytes(rows)}
+        self._attachment_cache[account.email] = payload
+        return payload
+
+    def large_messages(self, email: str) -> list[dict]:
+        report = self.last_report(email)
+        if report is None:
+            return []
+        excluded = self.exclusions(email)
+        rows = [
+            item.to_dict()
+            for item in report.messages
+            if "large_message" in item.flags and item.id not in excluded
+        ]
+        rows.sort(key=lambda item: item["size_bytes"], reverse=True)
+        return rows
+
+    def attachment_candidates(self, email: str) -> dict:
+        report = self.last_report(email)
+        messages = [item.to_dict() for item in report.messages] if report else []
+        rows = matching_attachments(
+            messages,
+            extensions=self.settings.attachment_extensions,
+            excluded_message_ids=self.exclusions(email),
+        )
+        return {"attachments": rows, "estimated_bytes": estimate_cloud_bytes(rows)}
+
+    def threshold_status(self, email: str) -> dict:
+        report = self.last_report(email)
+        measured = report.total_bytes if report else None
+        quota = None
+        try:
+            api = self._api(email)
+            if hasattr(api, "about_storage"):
+                quota = snapshot_from_drive_about(api.about_storage()).total_used_bytes
+        except Exception:
+            quota = None
+        notice = threshold_notice(
+            measured_gmail_bytes=measured,
+            quota_used_bytes=quota,
+            threshold_bytes=self.settings.threshold_bytes,
+        )
+        return notice.to_dict()
+
+    def cleanup_preview(self, email: str, message_ids: list[str]) -> dict:
+        messages = list(self.indexed_messages(email).values())
+        if not messages:
+            raise NeedsReconnect("Look up this mailbox before reviewing a cleanup.")
+        preview = preview_cleanup(messages, message_ids)
+        preview["excluded"] = sorted(self.exclusions(email).intersection(message_ids))
+        preview["permanent_delete"] = False
+        return preview
+
+    def cleanup(self, email: str, message_ids: list[str], *, confirmed: bool, archive_required_ids: list[str] | None = None) -> dict:
+        if not confirmed:
+            raise ConfirmationRequired("Cleanup stays paused until you choose Yes on the confirmation summary.")
+        account = self._require_account(email)
+        known = self._known_message_ids(account.email)
+        if not known:
+            raise NeedsReconnect("Look up this mailbox before cleaning it.")
+        archive = LocalArchive(self._account_dir(account.email))
+        verified = archive.verified_message_ids(account.email)
+        api = self._api(account.email)
+        result = execute_trash(
+            api.trash_message,
+            message_ids=message_ids,
+            known_ids=known,
+            confirmed=True,
+            verified_archive_ids=verified,
+            archive_required_ids=set(archive_required_ids or []),
+        )
+        self.activity.write(
+            "moved_to_trash",
+            f"Moved {len(result.trashed)} message(s) to Gmail Trash. Nothing was permanently deleted.",
+            account=account.email,
+        )
+        return result.to_dict()
+
+    def archive_local(self, email: str, items: list[dict], *, confirmed: bool) -> dict:
+        if not confirmed:
+            raise ConfirmationRequired("Nothing is archived until you confirm this archive.")
+        account = self._require_account(email)
+        known = self.indexed_messages(account.email)
+        api = None
+        archive = LocalArchive(self._account_dir(account.email))
+        stored = []
+        for item in items:
+            message_id = item["message_id"]
+            message = known.get(message_id)
+            if message is None:
+                raise IsolationError("That message is not in this account's list.")
+            data = item.get("data")
+            if data is None:
+                if api is None:
+                    api = self._api(account.email)
+                fetched = api.get_attachment(message_id, item["attachment_id"])
+                data = decode_attachment_data(fetched["data"])
+            entry = archive.store(
+                account_email=account.email,
+                message_id=message_id,
+                thread_id=str(message.get("thread_id") or ""),
+                subject=str(message.get("subject") or ""),
+                sender=str(message.get("sender") or ""),
+                date=message.get("date"),
+                filename=item.get("filename") or "attachment",
+                mime_type=item.get("mime_type") or "application/octet-stream",
+                data=data,
+                confirmed=True,
+            )
+            stored.append(entry)
+        self.activity.write("local_archive", f"Archived {len(stored)} attachment(s) on this device.", account=account.email)
+        return {"entries": stored, "trash_unchanged": True}
+
+    def list_local_archives(self, email: str) -> list[dict]:
+        account = self._require_account(email)
+        return LocalArchive(self._account_dir(account.email)).list_entries(account.email)
+
+    def restore_local(self, email: str, archive_id: str, dest: Path, *, allow_repeat: bool = False) -> dict:
+        account = self._require_account(email)
+        result = LocalArchive(self._account_dir(account.email)).restore(
+            account.email, archive_id, dest, allow_repeat=allow_repeat
+        )
+        self.activity.write("local_restore", f"Restored archive {archive_id}.", account=account.email)
+        result["limitation"] = RESTORE_LIMITATION
+        return result
+
+    def storage_snapshot(self, email: str) -> dict:
+        account = self._require_account(email)
+        payload = self._token(account.email)
+        if "https://www.googleapis.com/auth/drive.metadata.readonly" not in set(payload.get("scopes") or []):
+            from eadl_gmail_cleaner.gmail.storage_monitor import StorageSnapshot
+
+            snap = StorageSnapshot(
+                total_limit_bytes=None,
+                total_used_bytes=None,
+                drive_used_bytes=None,
+                drive_trash_bytes=None,
+                gmail_used_bytes=None,
+                photos_used_bytes=None,
+                unavailable={
+                    "total": "Google storage access has not been granted. Open Storage and allow the separate storage permission.",
+                    "drive": "Google Drive usage is unavailable until storage access is granted.",
+                    "gmail": "Gmail's separate quota is not published by the API used here.",
+                    "photos": "Google Photos usage is not published by the API used here.",
+                },
+            )
+            return snap.to_dict()
+        api = self._api(account.email)
+        try:
+            about = api.about_storage()
+        except Exception:
+            about = None
+        return snapshot_from_drive_about(about).to_dict()
+
+    def _cloud(self, email: str):
+        status = self.startup_status()
+        if not status.api_base_url:
+            return DemoCloud(self._account_dir(email))
+        status.raise_if_blocked()
+        payload = self._token(email)
+        return CloudApi(status.api_base_url, payload.get("session_token") or "", transport=self.transport)
+
+    def cloud_archives(self, email: str) -> list[dict]:
+        try:
+            return self._cloud(email).archives()
+        except Exception:
+            return []
+
+    def copy_local_archives_to_cloud(self, email: str | None = None, *, confirmed: bool) -> dict:
+        if not confirmed:
+            raise ConfirmationRequired("Nothing is copied into the demo trial until you confirm it.")
+        account = self._require_account(email)
+        archive = LocalArchive(self._account_dir(account.email))
+        stored = self._upload_local_entries(account.email, archive.list_entries(account.email))
+        self.activity.write("demo_cloud_copy", f"Copied {len(stored)} local archive(s) into the demo trial.", account=account.email)
+        return {"objects": stored}
+
+    def _upload_local_entries(self, email: str, entries: list[dict]) -> list[dict]:
+        archive = LocalArchive(self._account_dir(email))
+        cloud = self._cloud(email)
+        stored = []
+        for entry in entries:
+            blob = (archive.files / f"{entry['id']}.bin").read_bytes()
+            data = maybe_decompress(blob, bool(entry.get("compressed")))
+            stored.append(
+                cloud.upload(
+                    filename=entry.get("original_filename") or "attachment",
+                    mime_type=entry.get("mime_type") or "application/octet-stream",
+                    data=data,
+                    message_id=entry["message_id"],
+                    confirmed=True,
+                )
+            )
+        return stored
+
+    def _space_offer_path(self, email: str) -> Path:
+        return self._account_dir(email) / "space_offer.json"
+
+    def last_space_offer(self, email: str | None = None) -> dict | None:
+        account = self._require_account(email)
+        path = self._space_offer_path(account.email)
+        if not path.exists():
+            return None
+        data = json.loads(path.read_text(encoding="utf-8"))
+        return data if isinstance(data, dict) else None
+
+    def one_click(self, email: str | None = None, *, confirmed: bool) -> dict:
+        """Trash suggested mail, keep local and trial-cloud copies, and record the space offer.
+
+        Starred, important, primary, purchases, and updates are not in the search.
+        Nothing is permanently deleted, and no card is charged.
+        """
+        if not confirmed:
+            raise ConfirmationRequired("One click stays paused until you choose Yes.")
+        account = self._require_account(email)
+        rows = self.fetch_cleanup_messages(account.email)
+        ids = [str(item["id"]) for item in rows if item.get("id")]
+        trashed: list[str] = []
+        if ids:
+            trashed = self.cleanup(account.email, ids, confirmed=True)["trashed"]
+        local = self.list_local_archives(account.email)
+        archived_now = 0
+        if not local:
+            candidates = self.fetch_attachment_candidates(account.email).get("attachments") or []
+            if candidates:
+                self.archive_local(account.email, [candidates[0]], confirmed=True)
+                archived_now = 1
+                local = self.list_local_archives(account.email)
+        already = {item.get("message_id") for item in self.cloud_archives(account.email)}
+        pending = [entry for entry in local if entry.get("message_id") not in already]
+        copied = self._upload_local_entries(account.email, pending) if pending else []
+        try:
+            snap = self.storage_snapshot(account.email)
+        except Exception:
+            snap = {}
+        offer = offer_for_quota(snap.get("total_limit_bytes") if isinstance(snap, dict) else None)
+        self._space_offer_path(account.email).write_text(json.dumps(offer, indent=2), encoding="utf-8")
+        self.activity.write(
+            "one_click",
+            f"Moved {len(trashed)} suggested message(s) to Trash. Local new: {archived_now}. Cloud copied: {len(copied)}. Offer: {offer['eadl_pay']} {offer['currency']}.",
+            account=account.email,
+        )
+        return {
+            "trashed": trashed,
+            "trashed_count": len(trashed),
+            "archived_now": archived_now,
+            "local_count": len(local),
+            "cloud_copied": len(copied),
+            "offer": offer,
+            "permanent_delete": False,
+            "charged": False,
+        }
+
+    def cloud_subscription(self, email: str) -> dict:
+        try:
+            return self._cloud(email).subscription()
+        except Exception as exc:
+            return {"available": False, "detail": str(exc)}
+
+    def cloud_quote(self, email: str) -> dict:
+        return self._cloud(email).quote()
+
+    def cloud_checkout(self, email: str, quote_id: str, *, consent: bool) -> dict:
+        result = self._cloud(email).checkout(quote_id=quote_id, consent=consent)
+        self.activity.write("billing_checkout", "A subscription checkout was submitted with explicit consent.", account=email)
+        return result
+
+    def cloud_upload(self, email: str, items: list[dict], *, confirmed: bool) -> dict:
+        if not confirmed:
+            raise ConfirmationRequired("Nothing is uploaded until you confirm this cloud archive.")
+        account = self._require_account(email)
+        cloud = self._cloud(account.email)
+        finished = []
+        for item in items:
+            data = item.get("data")
+            if data is None:
+                raise ConfirmationRequired("Cloud upload needs the attachment bytes from an approved local read.")
+            finished.append(
+                cloud.upload(
+                    filename=item.get("filename") or "attachment",
+                    mime_type=item.get("mime_type") or "application/octet-stream",
+                    data=data,
+                    message_id=item["message_id"],
+                    confirmed=True,
+                )
+            )
+        self.activity.write("cloud_upload", f"Uploaded {len(finished)} verified object(s).", account=account.email)
+        return {"objects": finished, "gmail_unchanged": True}
+
+    def activity_feed(self, email: str | None = None) -> list[dict]:
+        return self.activity.read(email)
+
+    def dashboard(self) -> dict:
+        accounts = self.list_accounts()
+        active = self.active_account()
+        report = None
+        overview = None
+        local_bytes = 0
+        gmail_used = None
+        gmail_limit = None
+        if active:
+            report = self.last_report(active["email"])
+            overview = self.last_overview(active["email"])
+            local_bytes = LocalArchive(self._account_dir(active["email"])).total_bytes(active["email"])
+            if report is not None and report.total_bytes:
+                gmail_used = report.total_bytes
+            elif overview:
+                try:
+                    snap = self.storage_snapshot(active["email"])
+                except Exception:
+                    snap = {}
+                gmail_used = snap.get("total_used_bytes")
+                gmail_limit = snap.get("total_limit_bytes")
+        cloud_label = "Unavailable"
+        subscription_label = "Unavailable"
+        if active:
+            subscription = self.cloud_subscription(active["email"])
+            if subscription.get("available") is False:
+                cloud_label = "Unavailable"
+                subscription_label = subscription.get("detail") or "Unavailable"
+            else:
+                used = subscription.get("used_bytes")
+                cloud_label = str(used) if used is not None else "Unavailable"
+                subscription_label = subscription.get("status") or "Unavailable"
+            offer = self.last_space_offer(active["email"])
+            if offer:
+                subscription_label = f"${offer['eadl_pay']} EADL · {offer['next_plan_name']}"
+        scanned = report.scanned if report else int((overview or {}).get("scanned") or 0)
+        if report is not None and report.potential_savings_bytes:
+            savings = report.potential_savings_bytes
+            savings_estimated = False
+        else:
+            savings = int((overview or {}).get("potential_savings_bytes") or 0)
+            savings_estimated = bool((overview or {}).get("potential_savings_estimated"))
+        return {
+            "accounts": len(accounts),
+            "active_email": active["email"] if active else None,
+            "scanned": scanned,
+            "potential_savings_bytes": savings,
+            "potential_savings_estimated": savings_estimated,
+            "local_archive_bytes": local_bytes,
+            "cloud_archive": cloud_label,
+            "subscription": subscription_label,
+            "gmail_used_bytes": gmail_used,
+            "gmail_limit_bytes": gmail_limit,
+            "gmail_messages": scanned if overview or report else None,
+            "configured": self.startup_status().ok,
+        }
+
+    def privacy_text(self) -> str:
+        path = Path(__file__).resolve().parents[1] / "resources" / "privacy_notice.txt"
+        if path.exists():
+            return path.read_text(encoding="utf-8")
+        return "The privacy notice file is missing from this installation."
+
+    def restore_limitation(self) -> str:
+        return RESTORE_LIMITATION
+
+
+def build_controller(root: Path, **kwargs) -> Controller:
+    if "token_store" not in kwargs:
+        kwargs["token_store"] = MemoryTokenStore() if kwargs.get("memory_tokens") else KeyringTokenStore()
+    kwargs.pop("memory_tokens", None)
+    return Controller(root, **kwargs)

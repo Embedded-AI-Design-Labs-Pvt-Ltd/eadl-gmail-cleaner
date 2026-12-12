@@ -1,0 +1,41 @@
+EADL AI Gmail Cleaner — Privacy notice
+Embedded AI Design Labs Pvt Ltd
+https://www.embedailabs.com
+Version 2.0.0
+
+What you type
+You enter the Gmail address that Google should show on its own sign-in page. EADL uses that address only as a login hint. EADL does not ask for, see, transmit, or store your Gmail password.
+
+Google sign-in
+Authentication happens on Google's website. EADL receives an authorization code after you consent, then exchanges that code through the EADL API. The desktop application stores the resulting refresh token in the operating system credential store (Windows Credential Manager, macOS Keychain, or Linux Secret Service). Tokens are not written to a plaintext file.
+
+Permissions requested at first sign-in
+- openid and email, so the application knows which Google account you connected
+- gmail.modify, so it can read mail, change labels, and move messages to Trash
+
+The first sign-in does not request permission to permanently delete mail, to read Google Drive files, or to insert restored messages. Storage figures and email restore ask for those extra permissions only if you open those features.
+
+What is scanned
+The application reads message metadata that Gmail returns: sender, subject, date, labels, sizeEstimate, and attachment names and sizes. It stores that scan on this device, separately for each connected account. Message bodies are not uploaded to EADL during a scan.
+
+What can be archived
+Local archive copies an attachment onto this device only after you confirm it. Cloud archive uploads an attachment to a private EADL Google Cloud Storage bucket only after you confirm the upload and, for paid storage, the displayed price. Checksums are verified before the application offers to move the Gmail message to Trash. If you decline, the Gmail message stays where it is.
+
+Where cloud data lives
+Cloud copies are stored in EADL's private cloud storage, not in your Google Drive and not in your Google One quota. Uploading a copy does not increase your Google account storage allowance. Gmail and Google Photos breakdowns are shown as unavailable when Google's API does not provide them.
+
+Cleanup
+Approved cleanup moves messages to Gmail Trash. The application does not permanently delete Gmail messages. Emptying Trash is something Google does on its own schedule. You will see a confirmation summary and must choose Yes before anything is moved.
+
+Accounts
+Up to 10 Gmail accounts can be connected. Each account has its own token, scan, and archive. One account cannot open another's archives.
+
+Billing
+Paid cloud storage is optional. Scanning, local cleanup, and local archive work on the free plan. A price is shown only after an administrator publishes current infrastructure costs. You are charged only after you accept the amount, billing period, capacity, and renewal terms. If a payment fails or a subscription ends, existing cloud archives are kept for the published retention period and new uploads stop. EADL does not silently delete archives.
+
+Your choices
+You can remove an account from this device, export cloud archive metadata, restore a verified file, or request deletion of cloud archives. Cloud deletion after account closure waits for the retention period and a second confirmation.
+
+Contact
+Embedded AI Design Labs Pvt Ltd
+https://www.embedailabs.com

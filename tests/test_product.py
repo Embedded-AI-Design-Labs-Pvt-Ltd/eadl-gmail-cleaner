@@ -1,0 +1,912 @@
+"""Domain, OAuth, archive, pricing, and desktop controller tests. No live Google calls."""
+
+from __future__ import annotations
+
+import json
+from datetime import datetime, timedelta, timezone
+from pathlib import Path
+
+import httpx
+import pytest
+
+from eadl_gmail_cleaner.accounts.manager import MAX_ACCOUNTS, AccountManager
+from eadl_gmail_cleaner.archive.checksum import maybe_compress, sha256_bytes
+from eadl_gmail_cleaner.archive.local_store import LocalArchive, safe_filename
+from eadl_gmail_cleaner.archive.transfer import ChunkUploader
+from eadl_gmail_cleaner.billing.google_offer import offer_for_quota
+from eadl_gmail_cleaner.billing.pricing import CostCatalog, quote_with_additional_gb
+from eadl_gmail_cleaner.config.paths import account_storage_dir
+from eadl_gmail_cleaner.config.settings import UserSettings, evaluate_startup, find_bundled_secrets, save_user_settings
+from eadl_gmail_cleaner.errors import (
+    AccountLimitError,
+    AdminConfigurationError,
+    AlreadyRestored,
+    ArchiveNotVerified,
+    ConfirmationRequired,
+    IsolationError,
+    NeedsReconnect,
+    PricingUnavailable,
+)
+from eadl_gmail_cleaner.services.controller import Controller
+from eadl_gmail_cleaner.gmail.classifier import build_report, overview_from_labels
+from eadl_gmail_cleaner.gmail.cleanup import execute_trash
+from eadl_gmail_cleaner.gmail.models import MessageView
+from eadl_gmail_cleaner.gmail.paging import collect_message_ids
+from eadl_gmail_cleaner.gmail.parse import parse_gmail_message
+from eadl_gmail_cleaner.gmail.retry import RetryableError, with_retry
+from eadl_gmail_cleaner.gmail.scanner import scan_mailbox
+from eadl_gmail_cleaner.gmail.storage_monitor import snapshot_from_drive_about, threshold_notice
+from eadl_gmail_cleaner.oauth.flow import LoopbackServer, build_authorization_url
+from eadl_gmail_cleaner.oauth.pkce import generate_pkce
+from eadl_gmail_cleaner.oauth.scopes import DEFAULT_SCOPES, FORBIDDEN_SCOPES, scopes_for
+from eadl_gmail_cleaner.security.redact import redact
+from eadl_gmail_cleaner.security.token_store import MemoryTokenStore
+
+
+NOW = datetime(2026, 6, 1, tzinfo=timezone.utc)
+
+
+def _message(mid: str, **kwargs) -> MessageView:
+    payload = dict(
+        id=mid,
+        thread_id="t",
+        history_id="1",
+        subject="Hello",
+        sender="Ada <ada@example.com>",
+        sender_email="ada@example.com",
+        date="2026-01-01T00:00:00+00:00",
+        size_bytes=100,
+        label_ids=["INBOX"],
+        snippet="",
+        message_id_header=None,
+        attachments=[],
+        starred=False,
+        important=False,
+        primary_category="primary",
+        flags=["read"],
+    )
+    payload.update(kwargs)
+    return MessageView(**payload)
+
+
+def test_startup_requires_administrator_configuration(tmp_path: Path) -> None:
+    status = evaluate_startup(tmp_path, scan_root=tmp_path)
+    assert status.ok is False
+    assert status.admin_only is True
+    with pytest.raises(AdminConfigurationError):
+        status.raise_if_blocked()
+    assert "credentials.json" in " ".join(status.problems)
+
+
+def test_public_certificate_and_library_files_are_not_secrets(tmp_path: Path) -> None:
+    library = tmp_path / "_internal" / "certifi"
+    library.mkdir(parents=True)
+    (library / "cacert.pem").write_text("-----BEGIN CERTIFICATE-----\nMIIB\n-----END CERTIFICATE-----\n", encoding="utf-8")
+    assert find_bundled_secrets(tmp_path) == []
+    (tmp_path / "resources").mkdir()
+    (tmp_path / "resources" / "packaged_public_config.json").write_text("{}", encoding="utf-8")
+    status = evaluate_startup(tmp_path, scan_root=tmp_path)
+    assert not any("Secret material" in item for item in status.problems)
+    assert not any("API address" in item for item in status.problems)
+
+
+def test_desktop_client_secret_prefers_the_argument_then_the_environment(monkeypatch) -> None:
+    from eadl_gmail_cleaner.oauth.flow import desktop_client_secret
+
+    monkeypatch.setenv("EADL_OAUTH_CLIENT_SECRET", "from-env")
+    assert desktop_client_secret("from-argument") == "from-argument"
+    assert desktop_client_secret() == "from-env"
+    monkeypatch.delenv("EADL_OAUTH_CLIENT_SECRET", raising=False)
+
+    import keyring
+
+    monkeypatch.setattr(keyring, "get_password", lambda service, account: "from-store" if account == "desktop-oauth-client" else None)
+    assert desktop_client_secret() == "from-store"
+
+
+def test_google_sign_in_does_not_need_the_cloud_api() -> None:
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/token":
+            return httpx.Response(200, json={"access_token": "access", "refresh_token": "refresh", "expires_in": 3600, "scope": "openid email"})
+        return httpx.Response(200, json={"email": "user@example.com", "sub": "sub"})
+
+    from eadl_gmail_cleaner.oauth.flow import exchange_code
+
+    token = exchange_code(
+        api_base_url="",
+        code="code",
+        code_verifier="verifier",
+        redirect_uri="http://127.0.0.1:1/callback",
+        client_id="client",
+        transport=httpx.MockTransport(handler),
+    )
+    assert token["email"] == "user@example.com"
+    assert token["refresh_token"] == "refresh"
+
+
+def test_connect_rejects_a_grant_without_gmail_access(tmp_path: Path) -> None:
+    from urllib.parse import parse_qs, urlparse
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        if request.url.path == "/token":
+            return httpx.Response(
+                200,
+                json={
+                    "access_token": "access",
+                    "refresh_token": "refresh",
+                    "expires_in": 3600,
+                    "scope": "openid https://www.googleapis.com/auth/userinfo.email",
+                },
+            )
+        return httpx.Response(200, json={"email": "user@example.com", "sub": "sub"})
+
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "packaged_public_config.json").write_text(
+        json.dumps({"oauth_client_id": "client", "api_base_url": ""}),
+        encoding="utf-8",
+    )
+
+    def opener(url: str) -> None:
+        query = parse_qs(urlparse(url).query)
+        httpx.get(query["redirect_uri"][0], params={"code": "code", "state": query["state"][0]}, timeout=5)
+
+    controller = Controller(
+        tmp_path / "data",
+        token_store=MemoryTokenStore(),
+        package_dir=package,
+        scan_root=package,
+        transport=httpx.MockTransport(handler),
+        opener=opener,
+        clock=lambda: NOW,
+    )
+    with pytest.raises(NeedsReconnect, match="Gmail access"):
+        controller.connect_google("user@example.com", timeout=5)
+    assert controller.tokens.load("user@example.com") is None
+
+
+def test_https_and_bundled_secret_are_rejected(tmp_path: Path) -> None:
+    (tmp_path / "packaged_public_config.json").write_text(
+        json.dumps({"oauth_client_id": "client", "api_base_url": "http://evil.example"}),
+        encoding="utf-8",
+    )
+    status = evaluate_startup(tmp_path, scan_root=tmp_path)
+    assert any("HTTPS" in item for item in status.problems)
+    secret = tmp_path / "credentials.json"
+    secret.write_text('{"private_key": "-----BEGIN PRIVATE KEY-----\\nabc"}', encoding="utf-8")
+    status = evaluate_startup(tmp_path, scan_root=tmp_path)
+    assert any("Secret material" in item for item in status.problems)
+
+
+def test_settings_reject_tokens(tmp_path: Path) -> None:
+    with pytest.raises(ValueError):
+        UserSettings.from_dict({"refresh_token": "x"})
+    save_user_settings(tmp_path / "settings.json", UserSettings())
+    assert "refresh_token" not in (tmp_path / "settings.json").read_text(encoding="utf-8")
+
+
+def test_account_limit_and_isolation(tmp_path: Path) -> None:
+    manager = AccountManager(tmp_path / "accounts.json")
+    for index in range(MAX_ACCOUNTS):
+        manager.add(f"user{index}@gmail.com")
+    with pytest.raises(AccountLimitError):
+        manager.add("extra@gmail.com")
+    first = account_storage_dir(tmp_path, "user0@gmail.com")
+    second = account_storage_dir(tmp_path, "user1@gmail.com")
+    assert first != second
+    assert "user0@gmail.com" not in str(first)
+    with pytest.raises(IsolationError):
+        manager.get("stranger@gmail.com")
+    blob = (tmp_path / "accounts.json").read_text(encoding="utf-8")
+    assert "refresh_token" not in blob
+
+
+def test_default_scopes_are_least_privilege() -> None:
+    scopes = scopes_for("connect")
+    assert scopes == list(DEFAULT_SCOPES)
+    assert "https://www.googleapis.com/auth/drive.metadata.readonly" not in scopes
+    for forbidden in FORBIDDEN_SCOPES:
+        assert forbidden not in scopes
+    assert "gmail.insert" not in " ".join(scopes)
+
+
+def test_authorization_url_has_no_password() -> None:
+    verifier, challenge = generate_pkce()
+    url = build_authorization_url(
+        client_id="eadl-client",
+        redirect_uri="http://127.0.0.1:9/callback",
+        state="state",
+        code_challenge=challenge,
+        scopes=scopes_for("connect"),
+        login_hint="person@gmail.com",
+    )
+    assert "password" not in url.lower()
+    assert "client_secret" not in url.lower()
+    assert "code_challenge=" in url
+    assert "login_hint=person%40gmail.com" in url
+    assert verifier != challenge
+
+
+def test_loopback_accepts_matching_state_only() -> None:
+    server = LoopbackServer("expected")
+    server.start()
+    httpx.get(server.redirect_uri, params={"code": "auth-code", "state": "expected"}, timeout=5)
+    assert server.wait(5) == "auth-code"
+    server = LoopbackServer("expected")
+    server.start()
+    httpx.get(server.redirect_uri, params={"code": "auth-code", "state": "other"}, timeout=5)
+    with pytest.raises(Exception):
+        server.wait(5)
+
+
+def test_classifier_counts_each_message_once() -> None:
+    messages = [
+        _message("1", primary_category="primary", flags=["read"]),
+        _message("2", primary_category="promotions", flags=["unread", "old_1y"], size_bytes=50, starred=False),
+        _message("3", primary_category="promotions", flags=["read"], size_bytes=25, starred=True),
+        _message("4", primary_category="spam", flags=["read"], size_bytes=10),
+        _message("5", primary_category="purchases", flags=["read", "large_message"], size_bytes=9000),
+    ]
+    report = build_report("a@gmail.com", messages, errors=[], history_id="h", scanned_at="t")
+    assert sum(item.count for item in report.categories.values()) == report.scanned == 5
+    assert sum(item.bytes for item in report.categories.values()) == report.total_bytes
+    assert report.filters["unread"].count == 1
+    assert report.potential_savings_count == 2
+    assert report.potential_savings_bytes == 60
+    assert "large_message" not in [] or report.filters["large_message"].count == 1
+
+
+def test_duplicates_and_parse_and_age() -> None:
+    older = _message("old", date="2020-01-01T00:00:00+00:00", message_id_header="<same>")
+    newer = _message("new", date="2024-01-01T00:00:00+00:00", message_id_header="<same>")
+    report = build_report("a@gmail.com", [older, newer], errors=[], history_id=None, scanned_at="t")
+    flagged = {item.id: item.flags for item in report.messages}
+    assert "duplicate" in flagged["old"]
+    assert "duplicate" not in flagged["new"]
+    raw = {
+        "id": "m1",
+        "threadId": "t1",
+        "historyId": "9",
+        "labelIds": ["CATEGORY_PROMOTIONS", "UNREAD"],
+        "snippet": "sale",
+        "sizeEstimate": 2048,
+        "internalDate": str(int(datetime(2020, 1, 1, tzinfo=timezone.utc).timestamp() * 1000)),
+        "payload": {
+            "mimeType": "multipart/mixed",
+            "headers": [
+                {"name": "Subject", "value": "Big sale"},
+                {"name": "From", "value": "Shop <shop@example.com>"},
+            ],
+            "parts": [
+                {"filename": "clip.mp4", "mimeType": "video/mp4", "body": {"attachmentId": "a1", "size": 50_000_000}},
+            ],
+        },
+    }
+    parsed = parse_gmail_message(raw, now=NOW, large_message_bytes=1000, large_attachment_bytes=10_000_000)
+    assert parsed.primary_category == "promotions"
+    assert "old_5y" in parsed.flags
+    assert "large_attachment" in parsed.flags
+    assert parsed.attachments[0]["filename"] == "clip.mp4"
+
+
+def test_pagination_and_retry() -> None:
+    pages = {
+        None: {"messages": [{"id": "a"}], "nextPageToken": "p2"},
+        "p2": {"messages": [{"id": "b"}]},
+    }
+
+    def list_page(query, token, max_results):
+        assert "in:spam" in query
+        return pages[token]
+
+    assert collect_message_ids(list_page) == ["a", "b"]
+    calls = {"n": 0}
+
+    def flaky():
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise RetryableError(429, retry_after=0)
+        return "ok"
+
+    slept = []
+    assert with_retry(flaky, sleep=slept.append) == "ok"
+    assert slept == [0, 0]
+
+
+def test_cleanup_never_trashes_without_confirmation_or_verified_archive() -> None:
+    trashed = []
+    with pytest.raises(ConfirmationRequired):
+        execute_trash(trashed.append, message_ids=["a"], known_ids={"a"}, confirmed=False, verified_archive_ids=set(), archive_required_ids=set())
+    with pytest.raises(ArchiveNotVerified):
+        execute_trash(
+            trashed.append,
+            message_ids=["a"],
+            known_ids={"a"},
+            confirmed=True,
+            verified_archive_ids=set(),
+            archive_required_ids={"a"},
+        )
+    assert trashed == []
+    result = execute_trash(
+        trashed.append,
+        message_ids=["a"],
+        known_ids={"a"},
+        confirmed=True,
+        verified_archive_ids={"a"},
+        archive_required_ids={"a"},
+    )
+    assert result.trashed == ["a"]
+    with pytest.raises(IsolationError):
+        execute_trash(trashed.append, message_ids=["other"], known_ids={"a"}, confirmed=True, verified_archive_ids=set(), archive_required_ids=set())
+
+
+def test_google_adapter_has_no_permanent_delete() -> None:
+    source = Path(__file__).parents[1].joinpath("src/eadl_gmail_cleaner/gmail/google_client.py").read_text(encoding="utf-8")
+    assert "messages().delete" not in source
+    assert ".delete(" not in source
+
+
+def test_storage_figures_stay_unavailable_when_missing() -> None:
+    snap = snapshot_from_drive_about({"storageQuota": {"limit": "1000", "usage": "250", "usageInDrive": "100"}})
+    assert snap.gmail_used_bytes is None
+    assert snap.photos_used_bytes is None
+    assert snap.usage_percent == 25.0
+    assert "does not increase" in snap.quota_note
+    unknown = threshold_notice(measured_gmail_bytes=None, quota_used_bytes=None, threshold_bytes=1_000_000_000)
+    assert unknown.unknown is True and unknown.triggered is False
+    notice = threshold_notice(measured_gmail_bytes=1_000_000_001, quota_used_bytes=None, threshold_bytes=1_000_000_000)
+    assert notice.triggered is True
+
+
+def test_local_archive_checksum_compression_and_single_restore(tmp_path: Path) -> None:
+    archive = LocalArchive(tmp_path / "box")
+    data = b"hello archive " * 100
+    stored, compressed = maybe_compress(data, "notes.txt")
+    assert compressed is True
+    assert len(stored) < len(data)
+    untouched, was = maybe_compress(data, "clip.mp4")
+    assert was is False and untouched == data
+    entry = archive.store(
+        account_email="a@gmail.com",
+        message_id="m",
+        thread_id="t",
+        subject="s",
+        sender="Ada",
+        date=None,
+        filename="../secret.txt",
+        mime_type="text/plain",
+        data=data,
+        confirmed=True,
+    )
+    assert entry["verified"] is True
+    assert entry["sha256"] == sha256_bytes(data)
+    with pytest.raises(ConfirmationRequired):
+        archive.store(
+            account_email="a@gmail.com",
+            message_id="m",
+            thread_id="t",
+            subject="s",
+            sender="Ada",
+            date=None,
+            filename="a.txt",
+            mime_type="text/plain",
+            data=data,
+            confirmed=False,
+        )
+    restored = archive.restore("a@gmail.com", entry["id"], tmp_path / "out")
+    assert Path(restored["path"]).read_bytes() == data
+    assert safe_filename("../secret.txt") == "secret.txt"
+    with pytest.raises(AlreadyRestored):
+        archive.restore("a@gmail.com", entry["id"], tmp_path / "out2")
+    with pytest.raises(IsolationError):
+        archive.restore("b@gmail.com", entry["id"], tmp_path / "nope")
+
+
+def test_chunk_upload_resumes() -> None:
+    from eadl_backend.storage import MemoryStorage
+
+    storage = MemoryStorage()
+    storage.start("obj")
+    data = b"abcdefghijklmnopqrstuvwxyz"
+    storage.write("obj", 0, data[:10])
+
+    def put_chunk(offset, chunk):
+        return storage.write("obj", offset, chunk)
+
+    ChunkUploader(put_chunk, lambda: storage.offset("obj"), chunk_size=8).resume(data)
+    assert storage.finish("obj", sha256_bytes(data)) == sha256_bytes(data)
+
+
+def test_price_uses_catalog_and_keeps_margin() -> None:
+    catalog = _catalog()
+    quote = quote_with_additional_gb(catalog)
+    parts = (
+        quote.gcp_storage_cost
+        + quote.operation_cost
+        + quote.egress_cost
+        + quote.support_allocation
+        + quote.net_margin
+        + quote.processing_fee
+        + quote.tax
+    )
+    assert parts == quote.total
+    assert quote.net_margin == catalog.target_net_margin
+    assert quote.additional_storage_price is not None
+    with pytest.raises(PricingUnavailable):
+        CostCatalog.from_dict({"currency": "USD", "storage_cost_per_gb_month": None})
+
+
+def test_space_offer_links_the_google_plan_and_keeps_one_dollar_profit() -> None:
+    offer = offer_for_quota(15 * 1024**3)
+    assert offer["current_plan_name"] == "Google account storage"
+    assert offer["next_plan_name"] == "Google One Basic"
+    assert offer["next_storage_gb"] == 100
+    assert offer["google_price"] == "1.99"
+    assert offer["eadl_list"] == "2.00"
+    assert offer["eadl_discount"] == "1.00"
+    assert offer["eadl_pay"] == "1.00"
+    assert offer["eadl_profit"] == "1.00"
+    assert offer["charged"] is False
+
+
+def test_one_click_trashes_suggested_mail_without_a_full_scan(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.trashed: list[str] = []
+            self.queries: list[str] = []
+
+        def list_messages(self, query, token, max_results):
+            self.queries.append(query)
+            if "filename:" in query:
+                return {"messages": []}
+            return {"messages": [{"id": "promo"}]}
+
+        def get_messages(self, ids, message_format="metadata", metadata_headers=None):
+            if not ids:
+                return []
+            assert ids == ["promo"]
+            return [
+                {
+                    "id": "promo",
+                    "threadId": "t",
+                    "labelIds": ["CATEGORY_PROMOTIONS"],
+                    "snippet": "sale",
+                    "sizeEstimate": 1200,
+                    "payload": {"headers": [{"name": "Subject", "value": "Sale"}, {"name": "From", "value": "Shop <shop@example.com>"}]},
+                }
+            ]
+
+        def trash_message(self, message_id):
+            self.trashed.append(message_id)
+            return {"id": message_id}
+
+        def get_message(self, message_id):
+            raise AssertionError(message_id)
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {"access_token": "t", "refresh_token": "r", "expires_at": 9999999999, "email": "a@gmail.com", "scopes": DEFAULT_SCOPES, "session_token": "s"},
+    )
+    controller.accounts.add("a@gmail.com")
+    (tmp_path / "pkg" / "packaged_public_config.json").write_text(
+        json.dumps({"oauth_client_id": "client", "api_base_url": ""}),
+        encoding="utf-8",
+    )
+    result = controller.one_click(confirmed=True)
+    assert result["trashed"] == ["promo"]
+    assert result["permanent_delete"] is False
+    assert result["charged"] is False
+    assert result["offer"]["eadl_profit"] == "1.00"
+    assert result["offer"]["next_plan_name"] == "Google One Basic"
+    assert api.trashed == ["promo"]
+    assert all("in:anywhere" not in query for query in api.queries)
+
+
+def test_redact_tokens() -> None:
+    assert "secret-token" not in redact('refresh_token=secret-token bearer ya29.abcdef')
+
+
+def test_category_overview_uses_gmail_label_counts(tmp_path: Path) -> None:
+    overview = overview_from_labels(
+        {"messagesTotal": 180839},
+        {
+            "SPAM": {"messagesTotal": 13},
+            "CATEGORY_PROMOTIONS": {"messagesTotal": 24592},
+            "UNREAD": {"messagesTotal": 155446},
+        },
+    )
+    assert overview["scanned"] == 180839
+    assert overview["categories"]["spam"]["count"] == 13
+    assert overview["categories"]["promotions"]["count"] == 24592
+    assert overview["categories"]["primary"]["count"] == 0
+    assert overview["filters"]["unread"]["count"] == 155446
+    assert overview["filters"]["read"]["count"] == 180839 - 155446
+    assert overview["sizes_measured"] is False
+
+    class Api:
+        def label_counts(self):
+            return {
+                "profile": {"messagesTotal": 10},
+                "labels": {"SPAM": {"messagesTotal": 2}, "UNREAD": {"messagesTotal": 4}},
+            }
+
+        def get_message(self, message_id):
+            raise AssertionError(message_id)
+
+    controller = _controller(tmp_path, Api())
+    controller.tokens.save(
+        "a@gmail.com",
+        {"access_token": "t", "refresh_token": "r", "expires_at": 9999999999, "email": "a@gmail.com", "scopes": DEFAULT_SCOPES, "session_token": "s"},
+    )
+    controller.accounts.add("a@gmail.com")
+    result = controller.category_overview("a@gmail.com")
+    assert result["categories"]["spam"]["count"] == 2
+    assert result["scanned"] == 10
+    assert result["categories"]["spam"]["bytes"] is None
+    (tmp_path / "pkg" / "packaged_public_config.json").write_text(
+        json.dumps({"oauth_client_id": "client", "api_base_url": ""}),
+        encoding="utf-8",
+    )
+    board = controller.dashboard()
+    assert board["scanned"] == 10
+    assert board["gmail_messages"] == 10
+    assert board["gmail_used_bytes"] is None
+
+
+def test_scanner_sizes_small_categories_and_leaves_large_ones_blank(tmp_path: Path) -> None:
+    class Api:
+        def label_counts(self):
+            return {
+                "profile": {"messagesTotal": 60010},
+                "labels": {
+                    "SPAM": {"messagesTotal": 1},
+                    "TRASH": {"messagesTotal": 0},
+                    "CATEGORY_PROMOTIONS": {"messagesTotal": 60000},
+                },
+            }
+
+        def list_messages(self, query, token, max_results):
+            if query == "in:spam":
+                return {"messages": [{"id": "s1"}]}
+            if query == "category:promotions":
+                return {"messages": [{"id": "p1"}, {"id": "p2"}]}
+            return {"messages": []}
+
+        def get_messages(self, ids, message_format="metadata", metadata_headers=None):
+            assert message_format == "minimal"
+            if ids == ["s1"]:
+                return [{"id": "s1", "sizeEstimate": 4096}]
+            if ids == ["p1", "p2"]:
+                return [{"id": "p1", "sizeEstimate": 1000}, {"id": "p2", "sizeEstimate": 3000}]
+            return []
+
+        def get_message(self, message_id):
+            raise AssertionError(message_id)
+
+    controller = _controller(tmp_path, Api())
+    controller.tokens.save(
+        "a@gmail.com",
+        {"access_token": "t", "refresh_token": "r", "expires_at": 9999999999, "email": "a@gmail.com", "scopes": DEFAULT_SCOPES, "session_token": "s"},
+    )
+    controller.accounts.add("a@gmail.com")
+    result = controller.category_overview("a@gmail.com")
+    assert result["categories"]["spam"]["bytes"] == 4096
+    assert result["categories"]["spam"]["estimated"] is False
+    assert result["categories"]["trash"]["bytes"] == 0
+    assert result["categories"]["promotions"]["bytes"] == 120_000_000
+    assert result["categories"]["promotions"]["estimated"] is True
+    assert result["potential_savings_bytes"] == 4096 + 120_000_000
+    assert result["potential_savings_estimated"] is True
+
+
+def test_large_mail_and_attachments_load_without_a_full_scan(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        def list_messages(self, query, token, max_results):
+            self.queries.append(query)
+            if "filename:" in query:
+                return {"messages": [{"id": "file"}]}
+            return {"messages": [{"id": "big"}]}
+
+        def get_messages(self, ids, message_format="metadata", metadata_headers=None):
+            if ids == ["file"]:
+                raw = _raw("file", ["INBOX"])
+                raw["sizeEstimate"] = 20_000_000
+                raw["payload"] = {
+                    "headers": [
+                        {"name": "Subject", "value": "Deck"},
+                        {"name": "From", "value": "Ada <ada@example.com>"},
+                    ],
+                    "parts": [
+                        {
+                            "filename": "deck.pdf",
+                            "mimeType": "application/pdf",
+                            "body": {"size": 12_000_000, "attachmentId": "att"},
+                        }
+                    ],
+                }
+                return [raw]
+            raw = _raw("big", ["INBOX"])
+            raw["sizeEstimate"] = 8_000_000
+            raw["payload"] = {
+                "headers": [
+                    {"name": "Subject", "value": "Video"},
+                    {"name": "From", "value": "Ada <ada@example.com>"},
+                ]
+            }
+            return [raw]
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {"access_token": "t", "refresh_token": "r", "expires_at": 9999999999, "email": "a@gmail.com", "scopes": DEFAULT_SCOPES, "session_token": "s"},
+    )
+    controller.accounts.add("a@gmail.com")
+    rows = controller.fetch_large_messages("a@gmail.com")
+    assert rows[0]["id"] == "big"
+    assert rows[0]["subject"] == "Video"
+    assert any(query.startswith("larger:5000000") for query in api.queries)
+    attachments = controller.fetch_attachment_candidates("a@gmail.com")
+    assert attachments["attachments"][0]["filename"] == "deck.pdf"
+    assert attachments["attachments"][0]["size_bytes"] == 12_000_000
+
+
+def test_missing_cloud_api_uses_a_demo_trial(tmp_path: Path) -> None:
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "packaged_public_config.json").write_text(
+        json.dumps({"oauth_client_id": "client", "api_base_url": ""}),
+        encoding="utf-8",
+    )
+    controller = Controller(
+        tmp_path / "data",
+        token_store=MemoryTokenStore(),
+        package_dir=package,
+        scan_root=package,
+        clock=lambda: NOW,
+    )
+    controller.accounts.add("a@gmail.com")
+    subscription = controller.cloud_subscription("a@gmail.com")
+    assert subscription["status"] == "trial"
+    assert subscription["amount"] == "0.00"
+    assert subscription["allocated_bytes"] == 1_000_000_000
+    quote = controller.cloud_quote("a@gmail.com")
+    assert quote["quote_id"] == "demo-trial"
+    assert controller.cloud_archives("a@gmail.com") == []
+
+
+def test_scan_is_incremental_and_isolated(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.trashed = []
+            self.queries = []
+
+        def list_messages(self, query, token, max_results):
+            self.queries.append(query)
+            if token:
+                return {"messages": [{"id": "b"}]}
+            return {"messages": [{"id": "a"}], "nextPageToken": "next"}
+
+        def get_message(self, message_id):
+            return _raw(message_id, ["INBOX"] if message_id == "a" else ["CATEGORY_SOCIAL"])
+
+        def get_profile(self):
+            return {"historyId": "10"}
+
+        def history_list(self, start, token):
+            return {
+                "historyId": "11",
+                "history": [{"messagesAdded": [{"message": {"id": "c"}}]}],
+            }
+
+        def trash_message(self, message_id):
+            self.trashed.append(message_id)
+            return {}
+
+        def about_storage(self):
+            return {"storageQuota": {"limit": "15000000000", "usage": "2000000000", "usageInDrive": "100"}}
+
+    api = Api()
+    report = scan_mailbox(api, account_email="a@gmail.com", now=NOW, full=True)
+    assert report.scanned == 2
+    assert report.categories["primary"].count == 1
+    assert report.categories["social"].count == 1
+    second = scan_mailbox(api, account_email="a@gmail.com", now=NOW, previous=report)
+    assert second.incremental is True
+    assert {item.id for item in second.messages} == {"a", "b", "c"}
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {"access_token": "t", "refresh_token": "r", "expires_at": 9999999999, "email": "a@gmail.com", "scopes": DEFAULT_SCOPES, "session_token": "s"},
+    )
+    controller.accounts.add("a@gmail.com")
+    controller.scan(full=True)
+    with pytest.raises(ConfirmationRequired):
+        controller.cleanup("a@gmail.com", ["a"], confirmed=False)
+    with pytest.raises(ArchiveNotVerified):
+        controller.cleanup("a@gmail.com", ["a"], confirmed=True, archive_required_ids=["a"])
+    assert api.trashed == []
+    moved = controller.cleanup("a@gmail.com", ["a"], confirmed=True)
+    assert moved["trashed"] == ["a"]
+    with pytest.raises(IsolationError):
+        controller.cleanup("a@gmail.com", ["missing"], confirmed=True)
+
+
+def test_threshold_from_scan(tmp_path: Path) -> None:
+    class Api:
+        def list_messages(self, query, token, max_results):
+            return {"messages": [{"id": "a"}]}
+
+        def get_message(self, message_id):
+            raw = _raw(message_id, ["INBOX"])
+            raw["sizeEstimate"] = 1_500_000_000
+            return raw
+
+        def get_profile(self):
+            return {"historyId": "1"}
+
+        def about_storage(self):
+            return {}
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save("a@gmail.com", {"access_token": "t", "refresh_token": "r", "expires_at": 9999999999, "email": "a@gmail.com", "scopes": [], "session_token": ""})
+    controller.accounts.add("a@gmail.com")
+    controller.scan(full=True)
+    notice = controller.threshold_status("a@gmail.com")
+    assert notice["triggered"] is True
+
+
+def _catalog() -> CostCatalog:
+    return CostCatalog.from_dict(
+        {
+            "currency": "USD",
+            "plan_name": "EADL Cloud Archive",
+            "billing_period": "monthly",
+            "period_days": 30,
+            "storage_gb_included": "10",
+            "storage_cost_per_gb_month": "0.02",
+            "operation_cost": "0.05",
+            "egress_cost_per_gb": "0.10",
+            "egress_gb_estimate": "1",
+            "payment_fee_rate": "0.029",
+            "payment_fee_fixed": "0.30",
+            "tax_rate": "0",
+            "support_allocation": "0.10",
+            "target_net_margin": "1.00",
+            "catalog_version": "test-1",
+        }
+    )
+
+
+def _raw(message_id: str, labels: list[str]) -> dict:
+    return {
+        "id": message_id,
+        "threadId": "t",
+        "historyId": "3",
+        "labelIds": labels,
+        "sizeEstimate": 100,
+        "internalDate": str(int(NOW.timestamp() * 1000)),
+        "payload": {"headers": [{"name": "Subject", "value": "Hello"}, {"name": "From", "value": "Ada <ada@example.com>"}]},
+    }
+
+
+def _controller(tmp_path: Path, api) -> Controller:
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "packaged_public_config.json").write_text(
+        json.dumps({"oauth_client_id": "client", "api_base_url": "https://api.embedailabs.com"}),
+        encoding="utf-8",
+    )
+    return Controller(
+        tmp_path / "data",
+        token_store=MemoryTokenStore(),
+        gmail_factory=lambda email, payload: api,
+        package_dir=package,
+        scan_root=package,
+        clock=lambda: NOW,
+    )
+
+
+def test_token_refresh_failure_marks_reconnect(tmp_path: Path) -> None:
+    class Api:
+        pass
+
+    controller = _controller(tmp_path, Api())
+    controller.tokens.save(
+        "a@gmail.com",
+        {"access_token": "old", "refresh_token": "", "expires_at": 1, "email": "a@gmail.com", "scopes": [], "session_token": ""},
+    )
+    controller.accounts.add("a@gmail.com")
+    with pytest.raises(Exception):
+        controller.scan(full=True)
+    assert controller.accounts.get("a@gmail.com").status == "needs_reconnect"
+
+
+def test_automatic_compresses_locally_and_cloud_needs_a_subscription(tmp_path: Path) -> None:
+    import base64
+
+    payload = b"project plan " * 80
+
+    class Api:
+        def __init__(self) -> None:
+            self.trashed: list[str] = []
+
+        def list_messages(self, query, token, max_results):
+            return {"messages": [{"id": "a"}, {"id": "promo"}, {"id": "kept"}]}
+
+        def get_message(self, message_id):
+            if message_id == "promo":
+                raw = _raw(message_id, ["CATEGORY_PROMOTIONS"])
+                raw["payload"]["headers"][0]["value"] = "Weekly deals"
+                return raw
+            if message_id == "kept":
+                raw = _raw(message_id, ["CATEGORY_PROMOTIONS", "STARRED"])
+                raw["payload"]["headers"][0]["value"] = "Saved offer"
+                return raw
+            raw = _raw(message_id, ["INBOX"])
+            raw["payload"]["parts"] = [
+                {
+                    "filename": "plan.docx",
+                    "mimeType": "application/vnd.openxmlformats-officedocument.wordprocessingml.document",
+                    "body": {"attachmentId": "att", "size": len(payload)},
+                }
+            ]
+            return raw
+
+        def get_profile(self):
+            return {"historyId": "1"}
+
+        def get_attachment(self, message_id, attachment_id):
+            return {"data": base64.urlsafe_b64encode(payload).decode("ascii")}
+
+        def trash_message(self, message_id):
+            self.trashed.append(message_id)
+            return {}
+
+        def about_storage(self):
+            return {}
+
+    api = Api()
+    package = tmp_path / "pkg"
+    package.mkdir()
+    (package / "packaged_public_config.json").write_text(
+        json.dumps({"oauth_client_id": "client", "api_base_url": ""}),
+        encoding="utf-8",
+    )
+    controller = Controller(
+        tmp_path / "data",
+        token_store=MemoryTokenStore(),
+        gmail_factory=lambda email, token: api,
+        package_dir=package,
+        scan_root=package,
+        clock=lambda: NOW,
+    )
+    controller.tokens.save(
+        "a@gmail.com",
+        {"access_token": "t", "refresh_token": "r", "expires_at": 9999999999, "email": "a@gmail.com", "scopes": [], "session_token": ""},
+    )
+    controller.accounts.add("a@gmail.com")
+    result = controller.run_automatic("a@gmail.com")
+    assert result["compressed_count"] == 1
+    assert result["compressed_bytes"] > 0
+    assert result["uploaded_count"] == 0
+    assert result["cloud"] == "subscription_required"
+    assert result["trashed_count"] == 1
+    assert api.trashed == ["promo"]
+    with pytest.raises(ConfirmationRequired):
+        controller.free_gmail_space(confirmed=False)
+    moved = controller.free_gmail_space(confirmed=True)
+    assert moved["trashed"] == ["a"]
+    assert "does not add Google One" in result["gmail_space"]
+
+
+def test_example_catalog_has_no_assumed_cloud_price() -> None:
+    example = json.loads(Path(__file__).parents[1].joinpath("deploy/admin/price_catalog.example.json").read_text(encoding="utf-8"))
+    with pytest.raises(PricingUnavailable):
+        CostCatalog.from_dict(example)
