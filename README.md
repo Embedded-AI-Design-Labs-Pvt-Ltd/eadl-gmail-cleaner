@@ -4,9 +4,17 @@ Free desktop app from [Embedded AI Design Labs Pvt Ltd](https://www.embedailabs.
 
 There is no charge for the app, the scan, the local archive, or the demo cloud trial. Google asks for the password on Google's own page. This app never asks for it and never stores it.
 
+## Download and run
+
+1. On this page, choose **Code**, then **Download ZIP**, and unzip the folder.
+2. Double-click `setup.bat`. Wait until the window says the installer is ready.
+3. Open `dist\EADL-Gmail-Cleaner-2.0.0-Setup.exe`.
+4. Finish the installer and leave **Open EADL AI Gmail Cleaner** checked.
+5. The next time, open **EADL Gmail Cleaner** from the desktop or the Start menu.
+
 ## What you can do in a few minutes
 
-1. Download this project and open the app.
+1. Open **EADL Gmail Cleaner**.
 2. Enter your Gmail address and choose **Continue with Google**.
 3. Scan the mailbox. Category counts and sizes appear without downloading every message.
 4. Check three choices:
@@ -50,9 +58,16 @@ The same file copied into the free demo cloud.
 
 ## Run it
 
+After the ZIP is unzipped, `setup.bat` is the first step. When it finishes, run the installer it built:
+
+`dist\EADL-Gmail-Cleaner-2.0.0-Setup.exe`
+
+Leave **Open EADL AI Gmail Cleaner** checked on the last page. The desktop and Start menu shortcut is **EADL Gmail Cleaner**.
+
+To open the app from the unzipped folder without the installer, after `setup.bat` has finished:
+
 ```powershell
-python -m venv .venv
-.\.venv\Scripts\python.exe -m pip install -r requirements.txt
+$env:PYTHONPATH = "src"
 .\.venv\Scripts\python.exe -m eadl_gmail_cleaner
 ```
 
