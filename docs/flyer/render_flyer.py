@@ -4,13 +4,13 @@ import sys
 from pathlib import Path
 
 from PySide6.QtCore import QRect, Qt
-from PySide6.QtGui import QColor, QFont, QImage, QPainter, QPainterPath, QPixmap
+from PySide6.QtGui import QColor, QFont, QFontMetrics, QImage, QPainter, QPainterPath, QPixmap
 from PySide6.QtWidgets import QApplication
 
 
 ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "src"))
-from eadl_gmail_cleaner import __author__, __company__, __confidential__, __copyright__, __email__, __website__
+from eadl_gmail_cleaner import copyright_lines
 
 LOGO = ROOT / "src" / "eadl_gmail_cleaner" / "resources" / "company_logo.png"
 OUT = Path(__file__).resolve().parent / "eadl-gmail-cleaner-flyer.png"
@@ -149,19 +149,39 @@ def main() -> None:
     )
 
     footer = card.bottom() + 20
-    lines = [
-        ("github.com/Embedded-AI-Design-Labs-Pvt-Ltd/eadl-gmail-cleaner", 16, WHITE, True),
-        (__copyright__, 16, WHITE, True),
-        (f"{__confidential__} {__company__}", 15, PALE, False),
-        (f"Author - {__author__}", 15, PALE, False),
-        (__email__, 15, PALE, False),
-        (__website__, 15, PALE, False),
+    text(
+        painter,
+        "github.com/Embedded-AI-Design-Labs-Pvt-Ltd/eadl-gmail-cleaner",
+        QRect(24, footer, 1032, 28),
+        16,
+        WHITE,
+        True,
+        Qt.AlignCenter,
+    )
+    notice = [
+        (copyright_lines()[0], 18, WHITE, True),
+        (copyright_lines()[1], 16, PALE, False),
+        (copyright_lines()[2], 16, WHITE, True),
+        (copyright_lines()[3], 16, PALE, False),
+        (copyright_lines()[4], 16, PALE, False),
+        (copyright_lines()[5], 16, PALE, False),
     ]
-    for index, (value, size, color, bold) in enumerate(lines):
-        text(painter, value, QRect(24, footer + index * 28, 1032, 26), size, color, bold, Qt.AlignCenter)
+    block_width = max(QFontMetrics(font(size, bold)).horizontalAdvance(value) for value, size, _color, bold in notice)
+    left = (1080 - block_width) // 2
+    line_top = footer + 40
+    for index, (value, size, color, bold) in enumerate(notice):
+        text(
+            painter,
+            value,
+            QRect(left, line_top + index * 32, block_width, 28),
+            size,
+            color,
+            bold,
+            Qt.AlignLeft | Qt.AlignVCenter,
+        )
 
     painter.end()
-    bottom = footer + len(lines) * 28 + 24
+    bottom = line_top + len(notice) * 32 + 20
     if bottom > HEIGHT:
         raise SystemExit(f"flyer overflow: {bottom}")
     image = image.copy(0, 0, 1080, bottom)

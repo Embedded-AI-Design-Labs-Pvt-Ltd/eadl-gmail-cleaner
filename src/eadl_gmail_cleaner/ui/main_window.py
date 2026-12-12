@@ -33,15 +33,12 @@ from PySide6.QtWidgets import (
 )
 
 from eadl_gmail_cleaner import (
-    __author__,
     __brand__,
     __company__,
-    __confidential__,
-    __copyright__,
-    __email__,
     __product__,
     __version__,
     __website__,
+    copyright_lines,
 )
 from eadl_gmail_cleaner.gmail.storage_monitor import GOOGLE_ONE_PLANS_URL
 from eadl_gmail_cleaner.oauth.scopes import GMAIL_ACCESS_REQUIRED, has_gmail_modify
@@ -112,14 +109,9 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(48, 36, 48, 36)
         layout.addWidget(self._title(__product__))
         layout.addWidget(QLabel(f"{__company__}  ·  Version {__version__}"))
-        notice = QLabel(
-            f"{__copyright__}\n"
-            f"{__confidential__} {__company__}\n"
-            f"Author - {__author__}\n"
-            f"{__email__}\n"
-            f"{__website__}"
-        )
+        notice = QLabel("<br>".join(copyright_lines()))
         notice.setObjectName("muted")
+        notice.setTextFormat(Qt.TextFormat.RichText)
         layout.addWidget(notice)
         intro = QLabel(
             "Clean a Gmail mailbox with Google's own sign-in. Review what will move to Trash, "
@@ -248,7 +240,7 @@ class MainWindow(QMainWindow):
         row.setSpacing(0)
         sidebar = QFrame()
         sidebar.setObjectName("sidebar")
-        sidebar.setFixedWidth(220)
+        sidebar.setFixedWidth(280)
         side = QVBoxLayout(sidebar)
         logo = QLabel()
         logo.setPixmap(self._company_logo(188))
@@ -283,15 +275,12 @@ class MainWindow(QMainWindow):
         scroller.setWidget(nav_host)
         scroller.viewport().setStyleSheet("background: #0B1F33;")
         side.addWidget(scroller, stretch=1)
-        rights = QLabel(
-            f"{__copyright__}\n"
-            f"{__confidential__}\n"
-            f"{__company__}\n"
-            f"Author - {__author__}\n"
-            f"{__email__}"
+        rights = QLabel("<br>".join(copyright_lines()))
+        rights.setTextFormat(Qt.TextFormat.RichText)
+        rights.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
+        rights.setStyleSheet(
+            "QLabel { color: #D5DEE8; background: transparent; font-size: 12px; padding: 8px 12px 12px 12px; }"
         )
-        rights.setObjectName("brandSub")
-        rights.setWordWrap(True)
         side.addWidget(rights)
         row.addWidget(sidebar)
         self.feature_stack = QStackedWidget()

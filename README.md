@@ -65,8 +65,11 @@ The public Google client id ships with the app. The client secret is not in this
 - `docs/` — guides, security notes, and the screenshots above
 - `tests/` — automated tests with stand-in Google, storage, and billing services
 
-© 2026
-Confidential Embedded AI Design Labs Pvt Ltd
-Author - Muhammad Samiullah
-info@embedailabs.com
-https://www.embedailabs.com
+<p>
+© 2026<br>
+Confidential<br>
+Embedded AI Design Labs Pvt Ltd<br>
+Author - Muhammad Samiullah<br>
+<a href="mailto:info@embedailabs.com">info@embedailabs.com</a><br>
+<a href="https://www.embedailabs.com">https://www.embedailabs.com</a>
+</p>
