@@ -16,7 +16,7 @@ if (-not $Project -or -not $Bucket) {
 }
 
 gcloud config set project $Project
-gcloud services enable gmail.googleapis.com drive.googleapis.com storage.googleapis.com run.googleapis.com secretmanager.googleapis.com iamcredentials.googleapis.com
+gcloud services enable gmail.googleapis.com drive.googleapis.com storage.googleapis.com run.googleapis.com artifactregistry.googleapis.com secretmanager.googleapis.com iamcredentials.googleapis.com
 
 gcloud storage buckets create "gs://$Bucket" --location=$Region --uniform-bucket-level-access --public-access-prevention
 gcloud storage buckets update "gs://$Bucket" --update-labels=product=eadl-gmail-cleaner
@@ -28,5 +28,6 @@ gcloud storage buckets add-iam-policy-binding "gs://$Bucket" --member="serviceAc
 Write-Host ""
 Write-Host "Runtime identity: $Account"
 Write-Host "No JSON key was created. Deploy the API with this identity attached."
-Write-Host "Store EADL_JWT_SECRET, EADL_OAUTH_CLIENT_SECRET, and EADL_WEBHOOK_SECRET in Secret Manager."
+Write-Host "Store these Secret Manager names for Cloud Run: eadl-jwt-secret, eadl-oauth-client-secret, eadl-webhook-secret, eadl-database-url."
+Write-Host "Jenkins deploys only when EADL_GCP_PROJECT and EADL_GCS_BUCKET are set on the agent. It does not read a JSON key."
 Write-Host "Publish price_catalog.example.json only after filling current GCP prices."

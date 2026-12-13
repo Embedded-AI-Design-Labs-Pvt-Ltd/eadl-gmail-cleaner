@@ -1,0 +1,35 @@
+# Local API and database. This is not the customer desktop app.
+# Set EADL_JWT_SECRET before starting. Do not commit that value.
+# Leave EADL_GCS_BUCKET empty to keep uploads in memory.
+# Set it only when this process can use Application Default Credentials. Do not mount a JSON key.
+
+services:
+  api:
+    build:
+      context: ../..
+      dockerfile: deploy/docker/Dockerfile
+    ports:
+      - "8080:8080"
+    environment:
+      EADL_JWT_SECRET: ${EADL_JWT_SECRET:?Set EADL_JWT_SECRET to at least 32 characters. Do not commit it.}
+      EADL_DATABASE_URL: postgresql+psycopg://eadl:eadl_local_only@db:5432/eadl
+      EADL_GCS_BUCKET: ${EADL_GCS_BUCKET:-}
+      EADL_OAUTH_CLIENT_ID: ${EADL_OAUTH_CLIENT_ID:-}
+      EADL_OAUTH_CLIENT_SECRET: ${EADL_OAUTH_CLIENT_SECRET:-}
+      EADL_WEBHOOK_SECRET: ${EADL_WEBHOOK_SECRET:-}
+      EADL_PRICE_CATALOG: ${EADL_PRICE_CATALOG:-}
+    depends_on:
+      db:
+        condition: service_healthy
+
+  db:
+    image: postgres:16-alpine
+    environment:
+      POSTGRES_USER: eadl
+      POSTGRES_PASSWORD: eadl_local_only
+      POSTGRES_DB: eadl
+    healthcheck:
+      test: ["CMD-SHELL", "pg_isready -U eadl -d eadl"]
+      interval: 5s
+      timeout: 5s
+      retries: 10

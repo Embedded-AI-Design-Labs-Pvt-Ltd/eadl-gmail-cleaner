@@ -10,6 +10,7 @@ import httpx
 from fastapi.testclient import TestClient
 
 from eadl_backend.main import create_app
+from eadl_backend.storage import MemoryStorage, open_storage
 from eadl_backend.security import decode_jwt, encode_jwt, sign_webhook
 from eadl_gmail_cleaner.billing.pricing import CostCatalog, quote_with_additional_gb
 
@@ -77,6 +78,8 @@ def _app(clock=None, billing="mock"):
             "oauth_client_id": CLIENT_ID,
             "webhook_secret": WEBHOOK,
             "catalog": _catalog(),
+            "storage": MemoryStorage(),
+            "storage_name": "memory",
             "exchanger": FakeGoogle(),
             "allow_mock": billing == "mock",
             "billing_mode": "unconfigured" if billing == "off" else billing,
@@ -105,6 +108,25 @@ def _login(client: TestClient, code: str) -> tuple[str, str]:
     return body["session_token"], user_id
 
 
+def test_storage_uses_the_private_bucket_only_when_configured(monkeypatch) -> None:
+    monkeypatch.delenv("EADL_GCS_BUCKET", raising=False)
+    storage, name = open_storage()
+    assert name == "memory"
+    assert isinstance(storage, MemoryStorage)
+
+    class FakeBucket:
+        def __init__(self, bucket_name: str) -> None:
+            self.bucket_name = bucket_name
+
+    monkeypatch.setenv("EADL_GCS_BUCKET", "eadl-private")
+    monkeypatch.setattr("eadl_backend.storage.GoogleCloudStorage", FakeBucket)
+    storage, name = open_storage()
+    assert name == "gcs"
+    assert storage.bucket_name == "eadl-private"
+    body = TestClient(_app()).get("/v1/health").json()
+    assert body["storage"] == "memory"
+
+
 def test_health_hides_secrets() -> None:
     client = TestClient(_app())
     body = client.get("/v1/health").json()
@@ -122,6 +144,8 @@ def test_oauth_missing_admin_setup_is_rejected() -> None:
             "oauth_client_id": "",
             "webhook_secret": WEBHOOK,
             "catalog": _catalog(),
+            "storage": MemoryStorage(),
+            "storage_name": "memory",
             "exchanger": FakeGoogle(),
             "clock": lambda: NOW,
         }

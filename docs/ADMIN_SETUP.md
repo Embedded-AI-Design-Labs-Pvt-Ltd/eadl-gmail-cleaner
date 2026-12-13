@@ -70,7 +70,20 @@ uvicorn eadl_backend.main:app --host 0.0.0.0 --port 8080
 
 `GET /v1/health` reports whether OAuth and billing are configured. It does not return secret values.
 
-The container file is `deploy/docker/Dockerfile`. Give Cloud Run the runtime service account. Do not copy a key into the image.
+The container file is `deploy/docker/Dockerfile`. It installs the API dependencies, runs as a non-root user, and does not copy a key into the image.
+
+Run the API and its database on an administrator machine:
+
+```powershell
+$env:EADL_JWT_SECRET = "a-local-secret-at-least-32-characters"
+docker compose -f deploy/docker/docker-compose.yml up --build
+```
+
+Leave `EADL_GCS_BUCKET` empty for that local run. The API then keeps uploads in memory. Set `EADL_GCS_BUCKET` only when the process already has Application Default Credentials for the runtime service account. Do not mount a JSON key.
+
+Jenkins reads `Jenkinsfile`. Every build runs the tests and builds the API image. The Cloud Run deploy stage runs only on `main`, and only when the agent already has `EADL_GCP_PROJECT` and `EADL_GCS_BUCKET`. The image is pushed to Artifact Registry and Cloud Run uses the runtime service account. Secrets are read from Secret Manager names `eadl-jwt-secret`, `eadl-oauth-client-secret`, `eadl-webhook-secret`, and `eadl-database-url`. The job does not contain those values.
+
+Give Cloud Run the runtime service account. Do not copy a key into the image.
 
 ## Billing
 

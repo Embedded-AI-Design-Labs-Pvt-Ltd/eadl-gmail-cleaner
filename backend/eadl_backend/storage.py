@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import os
 
 
 class MemoryStorage:
@@ -74,3 +75,11 @@ class GoogleCloudStorage:
 
     def exists(self, object_name: str) -> bool:
         return self._bucket.blob(object_name).exists()
+
+
+def open_storage():
+    """Use the private bucket when an administrator set it. Otherwise keep uploads in memory."""
+    bucket = os.environ.get("EADL_GCS_BUCKET", "").strip()
+    if not bucket:
+        return MemoryStorage(), "memory"
+    return GoogleCloudStorage(bucket), "gcs"

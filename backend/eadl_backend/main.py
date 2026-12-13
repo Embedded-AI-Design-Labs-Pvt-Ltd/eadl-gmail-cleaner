@@ -16,7 +16,7 @@ from sqlalchemy import select
 
 from eadl_backend.db import AuditEvent, PaymentEvent, StorageObject, Subscription, UploadSession, User, init_db, make_engine, make_session_factory
 from eadl_backend.security import decode_jwt, encode_jwt, verify_webhook
-from eadl_backend.storage import MemoryStorage
+from eadl_backend.storage import open_storage
 from eadl_gmail_cleaner.billing.pricing import CostCatalog, quote_with_additional_gb
 from eadl_gmail_cleaner.errors import PricingUnavailable
 
@@ -464,6 +464,7 @@ def _settings(config: dict) -> dict:
         billing_mode = "unconfigured"
     if config.get("allow_mock"):
         billing_mode = "mock"
+    storage, storage_name = _chosen_storage(config)
     return {
         "database_url": config.get("database_url") or os.environ.get("EADL_DATABASE_URL", "sqlite:///eadl_backend.db"),
         "jwt_secret": config.get("jwt_secret") or os.environ.get("EADL_JWT_SECRET", ""),
@@ -471,13 +472,19 @@ def _settings(config: dict) -> dict:
         "oauth_client_id": config.get("oauth_client_id") or os.environ.get("EADL_OAUTH_CLIENT_ID", ""),
         "webhook_secret": config.get("webhook_secret") or os.environ.get("EADL_WEBHOOK_SECRET", ""),
         "catalog": catalog,
-        "storage": config.get("storage") or MemoryStorage(),
-        "storage_name": config.get("storage_name") or "memory",
+        "storage": storage,
+        "storage_name": storage_name,
         "exchanger": config.get("exchanger") or GoogleExchanger(),
         "billing_mode": billing_mode,
         "retention_days": int(config.get("retention_days") or os.environ.get("EADL_RETENTION_DAYS", "30")),
         "clock": config.get("clock") or (lambda: datetime.now(timezone.utc)),
     }
+
+
+def _chosen_storage(config: dict) -> tuple[object, str]:
+    if config.get("storage") is not None:
+        return config["storage"], str(config.get("storage_name") or "memory")
+    return open_storage()
 
 
 def _catalog_from_env() -> dict | None:
