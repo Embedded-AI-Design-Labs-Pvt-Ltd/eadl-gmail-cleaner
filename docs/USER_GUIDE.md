@@ -8,15 +8,15 @@ Use the installer published by Embedded AI Design Labs. You do not install Pytho
 
 1. Accept the privacy notice.
 2. Enter the date of birth and the mobile number registered with the Gmail account. These stay on this computer. They are not used to search Google for other Gmail addresses.
-3. Enter the Gmail address.
-4. Continue. Google's page opens for the password. The password is typed there, not in EADL.
-5. After Google returns, the mailbox scan starts on its own and the dashboard opens. Add more accounts the same way, up to 10. Select one on the dashboard to keep using scan and cleanup.
+3. Leave the Gmail address blank, or type one address if you want Google to open that account directly.
+4. Continue. Google's page lists the Gmail accounts already signed in on this computer. Pick one. The password is typed there, not in EADL.
+5. The dashboard lists that account with its message count and storage size. Choose Add Gmail account and pick each remaining mailbox, up to 10. Select one to scan and clean it.
 
 If the publisher sign-in configuration is missing, the app explains that an EADL administrator must finish setup. It does not ask you for a password or a credentials file.
 
 ## Accounts
 
-The dashboard lists up to 10 connected Gmail accounts. Scan account sizes reads each mailbox's message count. Use selected Gmail makes that account the one the rest of the app uses. Deeper scan selected opens message ids and sizes for that account.
+The dashboard lists up to 10 Gmail accounts signed in on this computer. Opening the dashboard reads each account's message count and Google storage size. Add Gmail account opens Google's account list so you can pick another mailbox. Use selected Gmail makes that account the one the rest of the app uses. Deeper scan selected opens message ids and sizes for that account.
 
 The Accounts screen can add, switch, reconnect, or remove an account. The limit is 10. Removing an account deletes its saved sign-in token from this device. It does not delete the Gmail mailbox.
 

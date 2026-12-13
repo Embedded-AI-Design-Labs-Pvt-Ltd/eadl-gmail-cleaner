@@ -12,7 +12,7 @@ There is no charge for the app, the scan, the local archive, or the demo cloud t
 4. Finish the installer and leave **Open EADL AI Gmail Cleaner** checked.
 5. The next time, open **EADL Gmail Cleaner** from the desktop or the Start menu.
 6. Enter the date of birth and the mobile number registered with the Gmail account, then choose **Show my Gmail accounts**.
-7. Choose **Add Gmail account**, enter that Gmail address, and sign in on Google's page. Repeat for each mailbox, up to 10.
+7. Choose **Add Gmail account**. Leave the address blank and continue. Google's page lists the Gmail accounts already signed in on this computer. Pick one, then repeat for each mailbox, up to 10. The dashboard shows each address, its message count, and its storage size.
 8. On the dashboard, select one of those accounts. **Use selected Gmail** continues the usual scan and cleanup. **Deeper scan selected** lists message ids and sizes so you can choose what to clean.
 
 The date of birth and mobile number stay on this computer. Google does not offer a lookup of every Gmail address from those details. The list shows the Gmail accounts you have signed in here.

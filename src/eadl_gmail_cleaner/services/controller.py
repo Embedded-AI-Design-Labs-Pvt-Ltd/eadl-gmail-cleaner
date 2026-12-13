@@ -148,10 +148,10 @@ class Controller:
         self.activity.write("account_removed", "The account and its saved sign-in token were removed from this device.", account=key)
         self._save_settings()
 
-    def connect_google(self, email: str, purpose: str = "connect", timeout: float = 180) -> dict:
+    def connect_google(self, email: str = "", purpose: str = "connect", timeout: float = 180) -> dict:
         status = self.startup_status()
         status.raise_if_blocked()
-        hint = normalize_email(email)
+        hint = normalize_email(email) if str(email or "").strip() else ""
         verifier, challenge = generate_pkce()
         state = generate_state()
         scopes = scopes_for(purpose)
@@ -178,10 +178,12 @@ class Controller:
             )
         finally:
             server.close()
-        if token["email"] != hint:
+        signed_in = normalize_email(str(token.get("email") or ""))
+        if hint and signed_in != hint:
             raise IsolationError(
                 "Google signed in a different account than the address you entered. That mailbox was not connected."
             )
+        hint = signed_in
         if not has_gmail_modify(token.get("scopes")):
             raise NeedsReconnect(GMAIL_ACCESS_REQUIRED)
         self.tokens.save(hint, token)
@@ -416,6 +418,7 @@ class Controller:
             cached = cache.get(account["email"]) if isinstance(cache.get(account["email"]), dict) else {}
             messages = cached.get("messages")
             size_bytes = cached.get("size_bytes")
+            limit_bytes = cached.get("limit_bytes")
             report = self.last_report(account["email"])
             overview = self.last_overview(account["email"])
             if report is not None and report.total_bytes:
@@ -431,21 +434,35 @@ class Controller:
                         profile = api.get_profile() or {}
                         if profile.get("messagesTotal") is not None:
                             messages = int(profile.get("messagesTotal") or 0)
+                    if hasattr(api, "about_storage"):
+                        snapshot = snapshot_from_drive_about(api.about_storage())
+                        if snapshot.total_used_bytes is not None:
+                            size_bytes = snapshot.total_used_bytes
+                        if snapshot.total_limit_bytes is not None:
+                            limit_bytes = snapshot.total_limit_bytes
                 except Exception:
                     pass
-                cache[account["email"]] = {"messages": messages, "size_bytes": size_bytes}
+                cache[account["email"]] = {
+                    "messages": messages,
+                    "size_bytes": size_bytes,
+                    "limit_bytes": limit_bytes,
+                }
             rows.append(
                 {
                     "email": account["email"],
                     "status": account["status"],
                     "messages": messages,
                     "size_bytes": size_bytes,
+                    "limit_bytes": limit_bytes,
                     "active": account["email"] == self.accounts.active_email,
                 }
             )
         if measure:
             self._save_roster_cache(cache)
-            self.activity.write("account_roster", f"Read message counts for {len(rows)} connected Gmail account(s).")
+            self.activity.write(
+                "account_roster",
+                f"Read message counts and storage size for {len(rows)} connected Gmail account(s).",
+            )
         return {"accounts": rows, "limit": MAX_ACCOUNTS, "shown": len(rows)}
 
     def deeper_scan(self, email: str | None = None, *, limit: int = 100, continue_scan: bool = False) -> dict:

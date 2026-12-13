@@ -159,10 +159,10 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(48, 36, 48, 36)
         layout.addWidget(self._title("Gmail account details"))
         layout.addWidget(self._muted(
-            "Enter the date of birth and the mobile number registered with the Gmail account. "
-            "They stay on this computer and open the list of Gmail accounts you connect here, up to 10. "
-            "They are not sent to Google to look up other addresses. "
-            "Each mailbox is added on Google's own sign-in page."
+            "Enter the date of birth and the mobile number registered with Gmail. "
+            "They stay on this computer. Google does not provide a search of every Gmail address from those details. "
+            "On the next page, leave the address blank and continue. Google's page lists the Gmail accounts already signed in on this computer. "
+            "Pick each one, up to 10. The dashboard then shows that address, its message count, and its storage size."
         ))
         form = QFormLayout()
         self.dob_input = QLineEdit()
@@ -202,12 +202,13 @@ class MainWindow(QMainWindow):
         layout.setContentsMargins(48, 36, 48, 36)
         layout.addWidget(self._title("Connect Gmail"))
         layout.addWidget(self._muted(
-            "Type the Gmail address and continue. Google opens next and asks for the password there. "
-            "EADL does not receive or store that password. Up to 10 Gmail accounts can be shown. "
-            "Scanning starts as soon as Google returns."
+            "Leave the address blank to open Google's account list, then pick one Gmail account. "
+            "Repeat with Add Gmail account for each mailbox, up to 10. "
+            "You can also type one address if you want Google to open that account directly. "
+            "The password stays on Google's page. After each sign-in, this app reads that account's message count and storage size."
         ))
         self.email_input = QLineEdit()
-        self.email_input.setPlaceholderText("name@gmail.com")
+        self.email_input.setPlaceholderText("Leave blank to choose from Google's account list")
         self.email_input.returnPressed.connect(self._start_connect)
         layout.addWidget(self.email_input)
         self.connect_error = QLabel("")
@@ -240,9 +241,6 @@ class MainWindow(QMainWindow):
 
     def _start_connect(self) -> None:
         email = self.email_input.text().strip()
-        if not email:
-            self.connect_error.setText("Enter the Gmail address. Google will ask for the password in the browser.")
-            return
         if not self.controller.privacy_accepted():
             self.controller.accept_privacy()
         status = self.controller.startup_status()
@@ -253,8 +251,8 @@ class MainWindow(QMainWindow):
             )
             return
         self.connect_button.setEnabled(False)
-        self.connect_error.setText("Opening Google. Enter the password on Google's page.")
-        self._worker = _Worker(lambda: self.controller.connect_google(email))
+        self.connect_error.setText("Opening Google. Pick a Gmail account and enter the password on Google's page.")
+        self._worker = _Worker(lambda: self.controller.connect_google(email, purpose="accounts"))
         self._worker.ok.connect(self._connected)
         self._worker.err.connect(self._connect_failed)
         self._worker.start()
@@ -265,11 +263,9 @@ class MainWindow(QMainWindow):
         self._route()
         self._refresh_accounts()
         self._show_feature("dashboard")
-        self.auto_note.setText("Scanning this Gmail account and moving suggested mail to Trash…")
-        self._worker = _Worker(lambda: self.controller.run_automatic())
-        self._worker.ok.connect(self._automatic_done)
-        self._worker.err.connect(lambda message: self.auto_note.setText(message))
-        self._worker.start()
+        self.auto_note.setText("Reading message counts and storage size for every connected Gmail account…")
+        self._roster_autoscan_started = True
+        self._scan_roster()
 
     def _automatic_done(self, result: dict) -> None:
         self.auto_note.setText(
@@ -396,7 +392,7 @@ class MainWindow(QMainWindow):
         self.roster_status = QLabel("Up to 10 Gmail accounts connected on this computer.")
         self.roster_status.setWordWrap(True)
         layout.addWidget(self.roster_status)
-        self.gmail_table = self._table(["Email", "Messages", "Size"])
+        self.gmail_table = self._table(["Email", "Messages", "Storage"])
         self.gmail_table.setMaximumHeight(280)
         layout.addWidget(self.gmail_table)
         roster_row = QHBoxLayout()
@@ -444,7 +440,16 @@ class MainWindow(QMainWindow):
         self.dash_cards["cloud"].setText(str(cloud))
         self.dash_cards["gmail"].setText(self._gmail_storage_text(data))
         self.dash_cards["plan"].setText(str(data["subscription"])[:180])
-        self._paint_roster(self._roster_or_empty())
+        roster = self._roster_or_empty()
+        self._paint_roster(roster)
+        pending = [
+            item
+            for item in roster.get("accounts") or []
+            if item.get("messages") is None or item.get("size_bytes") is None
+        ]
+        if pending and not getattr(self, "_roster_autoscan_started", False):
+            self._roster_autoscan_started = True
+            self._scan_roster()
 
     def _roster_or_empty(self) -> dict:
         try:
@@ -458,15 +463,25 @@ class MainWindow(QMainWindow):
         if data.get("error"):
             self.roster_status.setText(data["error"])
         else:
+            more = ""
+            if data["shown"] < data["limit"]:
+                more = " Choose Add Gmail account and pick each remaining mailbox on Google's page."
             self.roster_status.setText(
-                f"Showing {data['shown']} of {data['limit']} Gmail accounts connected on this computer. "
+                f"Showing {data['shown']} of up to {data['limit']} Gmail accounts signed in on this computer. "
                 "Select one to scan and clean it the same way as the rest of the app."
+                + more
             )
         rows = []
         for item in data.get("accounts") or []:
             messages = "—" if item.get("messages") is None else f"{int(item['messages']):,}"
-            size = "Not measured" if item.get("size_bytes") is None else format_bytes(item["size_bytes"])
-            rows.append([item["email"], messages, size])
+            size = item.get("size_bytes")
+            if size is None:
+                size_text = "Not measured"
+            elif item.get("limit_bytes"):
+                size_text = f"{format_bytes(size)} of {format_bytes(item['limit_bytes'])}"
+            else:
+                size_text = format_bytes(size)
+            rows.append([item["email"], messages, size_text])
         self._fill(self.gmail_table, rows)
 
     def _selected_gmail(self) -> str | None:
@@ -479,7 +494,7 @@ class MainWindow(QMainWindow):
         return item.text() if item else None
 
     def _scan_roster(self) -> None:
-        self.roster_status.setText("Reading message counts for the connected Gmail accounts…")
+        self.roster_status.setText("Reading message counts and storage size for every connected Gmail account…")
         self._roster_worker = _Worker(lambda: self.controller.account_roster(measure=True))
         self._roster_worker.ok.connect(self._paint_roster)
         self._roster_worker.err.connect(lambda message: self.roster_status.setText(message))
@@ -622,6 +637,11 @@ class MainWindow(QMainWindow):
         return item.text() if item else None
 
     def _add_account(self) -> None:
+        if len(self.controller.list_accounts()) >= 10:
+            self.roster_status.setText("Ten Gmail accounts are already connected. Remove one before adding another.")
+            return
+        self.email_input.clear()
+        self.connect_error.setText("")
         self.stack.setCurrentWidget(self.pages["connect"])
 
     def _switch_selected(self) -> None:

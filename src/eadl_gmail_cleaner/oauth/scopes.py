@@ -48,6 +48,8 @@ FORBIDDEN_SCOPES = (
 def scopes_for(purpose: str = "connect") -> list[str]:
     if purpose == "connect":
         return list(DEFAULT_SCOPES)
+    if purpose == "accounts":
+        return list(DEFAULT_SCOPES + STORAGE_SCOPES)
     if purpose == "storage":
         return list(DEFAULT_SCOPES + STORAGE_SCOPES)
     if purpose == "restore_email":

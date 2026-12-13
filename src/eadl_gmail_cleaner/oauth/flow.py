@@ -34,7 +34,7 @@ def build_authorization_url(
     state: str,
     code_challenge: str,
     scopes: list[str],
-    login_hint: str,
+    login_hint: str = "",
 ) -> str:
     if not client_id:
         raise AdminConfigurationError("The EADL Google OAuth client id is not configured.")
@@ -46,11 +46,15 @@ def build_authorization_url(
         "state": state,
         "code_challenge": code_challenge,
         "code_challenge_method": "S256",
-        "login_hint": login_hint,
         "access_type": "offline",
-        "prompt": "consent",
         "include_granted_scopes": "true",
     }
+    hint = str(login_hint or "").strip()
+    if hint:
+        query["login_hint"] = hint
+        query["prompt"] = "consent"
+    else:
+        query["prompt"] = "select_account consent"
     url = f"{AUTH_ENDPOINT}?{urlencode(query)}"
     lowered = url.lower()
     if "password" in lowered or "client_secret" in lowered:

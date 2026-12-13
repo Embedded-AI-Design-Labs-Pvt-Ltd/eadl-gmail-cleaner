@@ -215,6 +215,9 @@ def test_owner_details_stay_local_and_roster_is_capped(tmp_path: Path) -> None:
         def get_messages(self, message_ids, message_format="metadata", metadata_headers=None):
             return [_raw(item, ["INBOX"]) for item in message_ids]
 
+        def about_storage(self):
+            return {"storageQuota": {"limit": "16106127360", "usage": "5000000000", "usageInDrive": "100"}}
+
     controller = _controller(tmp_path, Api())
     with pytest.raises(ConfirmationRequired, match="date of birth"):
         controller.account_roster()
@@ -231,7 +234,7 @@ def test_owner_details_stay_local_and_roster_is_capped(tmp_path: Path) -> None:
     assert "9876543210" not in activity
     assert "1990-01-15" not in activity
     future = int(NOW.timestamp()) + 3600
-    for index in range(2):
+    for index in range(5):
         email = f"user{index}@gmail.com"
         controller.accounts.add(email)
         controller.tokens.save(
@@ -247,11 +250,14 @@ def test_owner_details_stay_local_and_roster_is_capped(tmp_path: Path) -> None:
         )
     quiet = controller.account_roster()
     assert quiet["limit"] == MAX_ACCOUNTS
-    assert quiet["shown"] == 2
+    assert quiet["shown"] == 5
     assert quiet["accounts"][0]["messages"] is None
     measured = controller.account_roster(measure=True)
-    assert measured["shown"] == 2
+    assert measured["shown"] == 5
+    assert [item["email"] for item in measured["accounts"]] == [f"user{index}@gmail.com" for index in range(5)]
     assert measured["accounts"][0]["messages"] == 12
+    assert measured["accounts"][4]["size_bytes"] == 5_000_000_000
+    assert measured["accounts"][4]["limit_bytes"] == 16_106_127_360
     assert measured["shown"] <= 10
     first = controller.deeper_scan("user0@gmail.com")
     assert first["messages"][0]["id"] == "m1"
@@ -274,6 +280,9 @@ def test_default_scopes_are_least_privilege() -> None:
     delete_scopes = scopes_for("permanent_delete")
     assert MAIL_SCOPE in delete_scopes
     assert "gmail.modify" in " ".join(delete_scopes)
+    account_scopes = scopes_for("accounts")
+    assert "https://www.googleapis.com/auth/drive.metadata.readonly" in account_scopes
+    assert MAIL_SCOPE not in account_scopes
 
 
 def test_authorization_url_has_no_password() -> None:
@@ -290,7 +299,19 @@ def test_authorization_url_has_no_password() -> None:
     assert "client_secret" not in url.lower()
     assert "code_challenge=" in url
     assert "login_hint=person%40gmail.com" in url
+    assert "prompt=consent" in url
     assert verifier != challenge
+    chooser = build_authorization_url(
+        client_id="eadl-client",
+        redirect_uri="http://127.0.0.1:9/callback",
+        state="state",
+        code_challenge=challenge,
+        scopes=scopes_for("accounts"),
+        login_hint="",
+    )
+    assert "login_hint=" not in chooser
+    assert "prompt=select_account+consent" in chooser
+    assert "drive.metadata.readonly" in chooser
 
 
 def test_loopback_accepts_matching_state_only() -> None:
