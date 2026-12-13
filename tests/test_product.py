@@ -491,7 +491,7 @@ def test_permanent_delete_continues_when_gmail_returns_404(tmp_path: Path) -> No
             self.deleted: list[str] = []
 
         def message_labels(self, message_id):
-            if message_id == "already":
+            if message_id == "already" or message_id in self.deleted:
                 raise MessageGone("That message is already gone from Gmail.")
             return {"id": message_id, "label_ids": ["TRASH"]}
 
@@ -535,6 +535,8 @@ def test_large_mail_can_be_deleted_without_trash(tmp_path: Path) -> None:
             self.deleted: list[str] = []
 
         def message_labels(self, message_id):
+            if message_id in self.deleted:
+                raise MessageGone("That message is already gone from Gmail.")
             return {"id": message_id, "label_ids": ["INBOX"]}
 
         def delete_message(self, message_id):
@@ -562,9 +564,54 @@ def test_large_mail_can_be_deleted_without_trash(tmp_path: Path) -> None:
     with pytest.raises(IsolationError):
         controller.permanent_delete("a@gmail.com", ["big"], confirmed=True)
     assert api.deleted == []
+    controller._large_message_cache["a@gmail.com"] = [{"id": "big", "size_bytes": 20}]
     result = controller.permanent_delete("a@gmail.com", ["big"], confirmed=True, require_trash=False)
     assert result["deleted"] == ["big"]
     assert api.deleted == ["big"]
+    assert controller._large_message_cache["a@gmail.com"] == []
+
+
+def test_delete_without_trash_retries_when_gmail_keeps_the_message(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.deleted: list[str] = []
+            self.batched: list[str] = []
+
+        def message_labels(self, message_id):
+            if message_id in self.batched:
+                raise MessageGone("That message is already gone from Gmail.")
+            return {"id": message_id, "label_ids": ["INBOX"]}
+
+        def delete_message(self, message_id):
+            self.deleted.append(message_id)
+            return {}
+
+        def batch_delete(self, message_ids):
+            self.batched.extend(message_ids)
+            return {}
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES) + [MAIL_SCOPE],
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    controller._remember_messages(
+        "a@gmail.com",
+        [{"id": "big", "primary_category": "primary", "label_ids": ["INBOX"], "size_bytes": 20, "subject": "File", "attachments": [{"filename": "clip.mp4", "size_bytes": 20}]}],
+    )
+    result = controller.permanent_delete("a@gmail.com", ["big"], confirmed=True, require_trash=False)
+    assert api.deleted == ["big"]
+    assert api.batched == ["big"]
+    assert result["deleted"] == ["big"]
 
 
 def test_storage_figures_stay_unavailable_when_missing() -> None:

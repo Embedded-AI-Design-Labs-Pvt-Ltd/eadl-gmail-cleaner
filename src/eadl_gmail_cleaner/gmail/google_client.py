@@ -6,7 +6,8 @@ and is limited to messages the caller has already confirmed are in Trash.
 
 from __future__ import annotations
 
-from eadl_gmail_cleaner.errors import MessageGone
+from eadl_gmail_cleaner.errors import MessageGone, NeedsReconnect
+from eadl_gmail_cleaner.oauth.scopes import PERMANENT_DELETE_REQUIRED
 from eadl_gmail_cleaner.gmail.retry import RetryableError, with_retry
 
 
@@ -131,11 +132,32 @@ class GoogleGmailService:
         return with_retry(call, sleep=self._sleep)
 
     def delete_message(self, message_id: str) -> dict:
-        """Permanently delete one message. The caller must already know it is in Trash."""
+        """Permanently delete one message, including its attachments. It does not go to Trash."""
 
         def call():
             try:
                 result = self._gmail.users().messages().delete(userId="me", id=message_id).execute()
+            except Exception as exc:
+                raise self._missing_or_translate(exc) from exc
+            return result if isinstance(result, dict) else {}
+
+        return with_retry(call, sleep=self._sleep)
+
+    def batch_delete(self, message_ids: list[str]) -> dict:
+        """Permanently delete many messages. Gmail does not move them to Trash."""
+        ids = [str(item) for item in message_ids if item]
+        if not ids:
+            return {}
+
+        def call():
+            try:
+                for start in range(0, len(ids), 1000):
+                    result = (
+                        self._gmail.users()
+                        .messages()
+                        .batchDelete(userId="me", body={"ids": ids[start : start + 1000]})
+                        .execute()
+                    )
             except Exception as exc:
                 raise self._missing_or_translate(exc) from exc
             return result if isinstance(result, dict) else {}
@@ -215,6 +237,8 @@ class GoogleGmailService:
         status = getattr(getattr(exc, "resp", None), "status", None)
         if status == 404:
             return MessageGone("That message is already gone from Gmail.")
+        if status == 403:
+            return NeedsReconnect(PERMANENT_DELETE_REQUIRED)
         return GoogleGmailService._translate(exc)
 
     @staticmethod

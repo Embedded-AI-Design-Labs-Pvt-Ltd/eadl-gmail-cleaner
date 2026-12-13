@@ -42,7 +42,7 @@ from eadl_gmail_cleaner import (
 )
 from eadl_gmail_cleaner.errors import NeedsReconnect
 from eadl_gmail_cleaner.gmail.storage_monitor import GOOGLE_ONE_PLANS_URL
-from eadl_gmail_cleaner.oauth.scopes import GMAIL_ACCESS_REQUIRED, has_gmail_modify
+from eadl_gmail_cleaner.oauth.scopes import GMAIL_ACCESS_REQUIRED, has_gmail_modify, has_permanent_delete
 from eadl_gmail_cleaner.ui.theme import format_bytes
 
 NAV = [
@@ -805,7 +805,8 @@ class MainWindow(QMainWindow):
             "2. Move selected to Trash. Then open Cleanup, choose Trash, and choose Permanently delete selected. "
             "Until that second step, Gmail can still restore Trash for about 30 days.\n"
             "3. Or choose Delete selected without Trash. That asks Yes or No. "
-            "Yes removes the selected large emails immediately. They do not go to Trash and cannot be restored."
+            "Yes removes the selected large emails and their attachments immediately. "
+            "They do not go to Trash and cannot be restored."
         ))
         self.large_status = QLabel("Large emails have not been loaded.")
         self.large_status.setWordWrap(True)
@@ -935,8 +936,8 @@ class MainWindow(QMainWindow):
         answer = QMessageBox.question(
             self,
             "Delete without Trash",
-            f"Permanently delete {preview['count']} large email(s) ({format_bytes(preview['bytes'])}) without moving them to Trash?\n\n"
-            "Yes removes them forever. Gmail will not keep them for 30 days, and this app cannot restore them.\n"
+            f"Permanently delete {preview['count']} large email(s) ({format_bytes(preview['bytes'])}) and their attachments?\n\n"
+            "Yes removes them from Gmail now. They do not go to Trash and cannot be restored.\n"
             "No leaves them where they are.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
@@ -944,27 +945,30 @@ class MainWindow(QMainWindow):
         if answer != QMessageBox.StandardButton.Yes:
             return
         email = active["email"]
+        try:
+            self._ensure_permanent_delete(email)
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete without Trash", str(exc))
+            return
 
         def job() -> dict:
-            try:
-                return self.controller.permanent_delete(email, ids, confirmed=True, require_trash=False)
-            except NeedsReconnect:
-                self.controller.connect_google(email, purpose="permanent_delete")
-                return self.controller.permanent_delete(email, ids, confirmed=True, require_trash=False)
+            return self.controller.permanent_delete(email, ids, confirmed=True, require_trash=False)
 
         def finished(result: dict) -> None:
             deleted = result.get("deleted") or []
             gone = result.get("already_gone") or []
             lines = []
             if deleted:
-                lines.append(f"Permanently deleted {len(deleted)} large email(s) without Trash.")
+                lines.append(
+                    f"Permanently deleted {len(deleted)} large email(s) and their attachments. "
+                    "They are not in Trash and cannot be restored."
+                )
             if gone:
                 lines.append(f"{len(gone)} were already gone from Gmail.")
             if not lines:
                 lines.append("No large emails were permanently deleted.")
             QMessageBox.information(self, "Delete without Trash", " ".join(lines))
-            self._large_rows = None
-            self._refresh_large()
+            self._reload_large()
 
         self.large_status.setText("Permanently deleting the selected large emails…")
         self._large_delete_worker = _Worker(job)
@@ -972,8 +976,42 @@ class MainWindow(QMainWindow):
         self._large_delete_worker.err.connect(lambda message: QMessageBox.warning(self, "Delete without Trash", message))
         self._large_delete_worker.start()
 
+    def _ensure_permanent_delete(self, email: str) -> None:
+        account = next((item for item in self.controller.list_accounts() if item.get("email") == email), {})
+        if not has_permanent_delete(account.get("scopes")):
+            self.controller.connect_google(email, purpose="permanent_delete")
+
+    def _reload_large(self) -> None:
+        active = self.controller.active_account()
+        if not active or self._large_running:
+            return
+        self._large_running = True
+        self._large_rows = None
+        email = active["email"]
+        minimum = format_bytes(self.controller.settings.large_message_bytes)
+        self.large_status.setText(f"Checking Gmail for emails larger than {minimum}…")
+
+        def finished(rows: list) -> None:
+            self._large_running = False
+            self._large_rows = rows
+            self._paint_large(rows)
+
+        def failed(message: str) -> None:
+            self._large_running = False
+            self.large_status.setText(message)
+
+        self._large_worker = _Worker(lambda: self.controller.fetch_large_messages(email, live=True))
+        self._large_worker.ok.connect(finished)
+        self._large_worker.err.connect(failed)
+        self._large_worker.start()
+
     def _page_attachments(self) -> QWidget:
         page, layout = self._feature("Large attachments")
+        layout.addWidget(self._muted(
+            "Delete selected without Trash asks Yes or No. "
+            "Yes removes the selected emails and their attachments from Gmail. "
+            "They do not go to Trash and cannot be restored."
+        ))
         self.attach_banner = QLabel("")
         self.attach_banner.setWordWrap(True)
         self._attachment_payload = None
@@ -981,10 +1019,16 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.attach_banner)
         self.attach_table = self._table(["", "File", "Size", "Sender", "Subject", "Date", "Id"])
         layout.addWidget(self.attach_table)
+        actions = QHBoxLayout()
         button = QPushButton("Archive selected locally")
-        button.setObjectName("primary")
+        button.setObjectName("secondary")
         button.clicked.connect(self._archive_selected_local)
-        layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
+        wipe = QPushButton("Delete selected without Trash")
+        wipe.setObjectName("primary")
+        wipe.clicked.connect(self._delete_attachments_without_trash)
+        actions.addWidget(wipe)
+        actions.addWidget(button)
+        layout.addLayout(actions)
         return page
 
     def _refresh_attachments(self) -> None:
@@ -1053,6 +1097,79 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Archive", str(exc))
             return
         QMessageBox.information(self, "Archive", "The local archive was verified. The Gmail messages were not moved.")
+
+    def _delete_attachments_without_trash(self) -> None:
+        active = self.controller.active_account()
+        ids = list(dict.fromkeys(self._checked_ids(self.attach_table, 6)))
+        if not active or not ids:
+            self.attach_banner.setText("Select one or more large attachments first.")
+            return
+        try:
+            preview = self.controller.permanent_delete_preview(active["email"], ids, require_trash=False)
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete without Trash", str(exc))
+            return
+        answer = QMessageBox.question(
+            self,
+            "Delete without Trash",
+            f"Permanently delete {preview['count']} email(s) ({format_bytes(preview['bytes'])}) and their attachments?\n\n"
+            "Yes removes them from Gmail now. They do not go to Trash and cannot be restored.\n"
+            "No leaves them where they are.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        email = active["email"]
+        try:
+            self._ensure_permanent_delete(email)
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete without Trash", str(exc))
+            return
+
+        def job() -> dict:
+            return self.controller.permanent_delete(email, ids, confirmed=True, require_trash=False)
+
+        def finished(result: dict) -> None:
+            deleted = result.get("deleted") or []
+            gone = result.get("already_gone") or []
+            lines = []
+            if deleted:
+                lines.append(f"Permanently deleted {len(deleted)} email(s) and their attachments. They are not in Trash and cannot be restored.")
+            if gone:
+                lines.append(f"{len(gone)} were already gone from Gmail.")
+            if not lines:
+                lines.append("No mail was permanently deleted.")
+            QMessageBox.information(self, "Delete without Trash", " ".join(lines))
+            self._reload_attachments()
+
+        self.attach_banner.setText("Permanently deleting the selected emails and attachments…")
+        self._attach_delete_worker = _Worker(job)
+        self._attach_delete_worker.ok.connect(finished)
+        self._attach_delete_worker.err.connect(lambda message: QMessageBox.warning(self, "Delete without Trash", message))
+        self._attach_delete_worker.start()
+
+    def _reload_attachments(self) -> None:
+        active = self.controller.active_account()
+        if not active or self._attachment_running:
+            return
+        self._attachment_running = True
+        self._attachment_payload = None
+        email = active["email"]
+
+        def finished(payload: dict) -> None:
+            self._attachment_running = False
+            self._attachment_payload = payload
+            self._paint_attachments(payload)
+
+        def failed(message: str) -> None:
+            self._attachment_running = False
+            self.attach_banner.setText(message)
+
+        self._attachment_worker = _Worker(lambda: self.controller.fetch_attachment_candidates(email, live=True))
+        self._attachment_worker.ok.connect(finished)
+        self._attachment_worker.err.connect(failed)
+        self._attachment_worker.start()
 
     def _page_cleanup(self) -> QWidget:
         page, layout = self._feature("Cleanup confirmation")

@@ -642,18 +642,19 @@ class Controller:
         self._remember_messages(account.email, rows)
         return rows
 
-    def fetch_large_messages(self, email: str | None = None) -> list[dict]:
+    def fetch_large_messages(self, email: str | None = None, *, live: bool = False) -> list[dict]:
         """Emails at or above the large-message setting, without scanning the whole mailbox."""
         account = self._require_account(email)
-        cached = self._large_message_cache.get(account.email)
-        if cached is not None:
-            return cached
-        report = self.last_report(account.email)
-        if report and any("large_message" in item.flags for item in report.messages):
-            rows = self.large_messages(account.email)
-            self._remember_messages(account.email, rows)
-            self._large_message_cache[account.email] = rows
-            return rows
+        if not live:
+            cached = self._large_message_cache.get(account.email)
+            if cached is not None:
+                return cached
+            report = self.last_report(account.email)
+            if report and any("large_message" in item.flags for item in report.messages):
+                rows = self.large_messages(account.email)
+                self._remember_messages(account.email, rows)
+                self._large_message_cache[account.email] = rows
+                return rows
         minimum = self.settings.large_message_bytes
         api = self._api(account.email)
         ids = collect_message_ids(
@@ -678,17 +679,18 @@ class Controller:
         self._large_message_cache[account.email] = rows
         return rows
 
-    def fetch_attachment_candidates(self, email: str | None = None) -> dict:
+    def fetch_attachment_candidates(self, email: str | None = None, *, live: bool = False) -> dict:
         """Matching attachment types at or above the large-attachment setting."""
         account = self._require_account(email)
-        cached = self._attachment_cache.get(account.email)
-        if cached is not None:
-            return cached
-        report = self.last_report(account.email)
-        if report and report.messages:
-            payload = self.attachment_candidates(account.email)
-            self._attachment_cache[account.email] = payload
-            return payload
+        if not live:
+            cached = self._attachment_cache.get(account.email)
+            if cached is not None:
+                return cached
+            report = self.last_report(account.email)
+            if report and report.messages:
+                payload = self.attachment_candidates(account.email)
+                self._attachment_cache[account.email] = payload
+                return payload
         minimum = self.settings.large_attachment_bytes
         api = self._api(account.email)
         ids = collect_message_ids(
@@ -795,6 +797,38 @@ class Controller:
         )
         return result.to_dict()
 
+    def _message_still_present(self, api, message_id: str) -> bool:
+        if not hasattr(api, "message_labels"):
+            return False
+        try:
+            api.message_labels(message_id)
+        except MessageGone:
+            return False
+        return True
+
+    def _forget_messages(self, email: str, message_ids: list[str]) -> None:
+        gone = {str(item) for item in message_ids if item}
+        if not gone:
+            return
+        bucket = self._listed_messages.get(email)
+        if bucket:
+            for message_id in gone:
+                bucket.pop(message_id, None)
+        cached = self._large_message_cache.get(email)
+        if cached is not None:
+            self._large_message_cache[email] = [item for item in cached if str(item.get("id")) not in gone]
+        attachments = self._attachment_cache.get(email)
+        if isinstance(attachments, dict):
+            rows = [item for item in attachments.get("attachments") or [] if str(item.get("message_id")) not in gone]
+            attachments["attachments"] = rows
+            attachments["estimated_bytes"] = estimate_cloud_bytes(rows)
+        path = self._report_path(email)
+        if not path.exists():
+            return
+        report = ScanReport.from_dict(json.loads(path.read_text(encoding="utf-8")))
+        report.messages = [item for item in report.messages if item.id not in gone]
+        path.write_text(json.dumps(report.to_dict(), indent=2), encoding="utf-8")
+
     def permanent_delete_preview(self, email: str, message_ids: list[str], *, require_trash: bool = True) -> dict:
         messages = list(self.indexed_messages(email).values())
         if not messages:
@@ -840,8 +874,21 @@ class Controller:
                     current["primary_category"] = "trash"
             fresh.append(current)
         result = execute_permanent_delete(api.delete_message, messages=fresh, confirmed=True, require_trash=require_trash)
+        lingering = [message_id for message_id in result.deleted if self._message_still_present(api, message_id)]
+        if lingering and hasattr(api, "batch_delete"):
+            try:
+                api.batch_delete(lingering)
+            except MessageGone:
+                pass
+            lingering = [message_id for message_id in lingering if self._message_still_present(api, message_id)]
+        if lingering:
+            raise Exception(
+                "Gmail still has the selected mail, including its attachments. "
+                "It was not permanently deleted, so it could still be restored. Allow full Gmail access and try Yes again."
+            )
         gone = already_gone + list(result.already_gone)
-        where = "from Trash" if require_trash else "without moving them to Trash"
+        self._forget_messages(account.email, list(result.deleted) + gone)
+        where = "from Trash" if require_trash else "without Trash. The messages and their attachments cannot be restored"
         self.activity.write(
             "permanently_deleted",
             f"Permanently deleted {len(result.deleted)} message(s) {where}. {len(gone)} were already gone.",
