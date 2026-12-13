@@ -639,7 +639,7 @@ def test_unread_and_read_delete_is_listed_with_size_and_content(tmp_path: Path) 
         },
     )
     controller.accounts.add("a@gmail.com")
-    with pytest.raises(ValueError, match="unread or read"):
+    with pytest.raises(ValueError, match="mail folder"):
         controller.fetch_read_state(state="spam")
     unread = controller.fetch_read_state("a@gmail.com", state="unread")
     assert api.queries[0] == "is:unread -in:trash -is:starred -is:important"
@@ -667,6 +667,174 @@ def test_unread_and_read_delete_is_listed_with_size_and_content(tmp_path: Path) 
     assert removed["latest"]["bytes"] == 400
     assert removed["latest"]["items"][0]["content"] == "clip.mp4"
     assert "clip.mp4" not in controller.activity.read("a@gmail.com")[-1]["detail"]
+
+
+def test_complete_unread_and_read_folders_update_dashboard_size(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+            self.batched: list[str] = []
+            self.gone = False
+
+        def list_messages(self, query, token, max_results):
+            self.queries.append(query)
+            if self.gone or query.startswith("-is:unread"):
+                if query.startswith("-is:unread") and not self.gone:
+                    return {"messages": [{"id": "r1"}]}
+                return {"messages": []}
+            if token == "next":
+                return {"messages": [{"id": "u2"}]}
+            return {"messages": [{"id": "u1"}], "nextPageToken": "next"}
+
+        def get_messages(self, message_ids, message_format="metadata", metadata_headers=None):
+            rows = []
+            for message_id in message_ids:
+                raw = _raw(message_id, ["INBOX", "UNREAD"] if str(message_id).startswith("u") else ["INBOX"])
+                raw["payload"]["headers"][0]["value"] = f"Subject {message_id}"
+                raw["sizeEstimate"] = 2500 if message_id == "u1" else 800
+                rows.append(raw)
+            return rows
+
+        def batch_delete(self, message_ids):
+            self.batched.extend(message_ids)
+            self.gone = True
+            return {}
+
+        def get_profile(self):
+            return {"messagesTotal": 10 if self.gone else 12}
+
+        def about_storage(self):
+            usage = "9000" if self.gone else "12300"
+            return {"storageQuota": {"limit": "15000", "usage": usage, "usageInDrive": "1"}}
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES) + [MAIL_SCOPE],
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    with pytest.raises(ConfirmationRequired):
+        controller.permanent_delete_read_state_folder("a@gmail.com", state="unread", confirmed=False)
+    assert api.batched == []
+    preview = controller.preview_read_state_folder("a@gmail.com", state="unread")
+    assert preview["count"] == 2
+    assert preview["bytes"] == 3300
+    assert api.queries[0] == "is:unread -in:trash -is:starred -is:important"
+    result = controller.permanent_delete_read_state_folder("a@gmail.com", state="unread", confirmed=True)
+    assert result["complete"] is True
+    assert result["deleted"] == ["u1", "u2"]
+    assert result["bytes"] == 3300
+    assert result["total_size_bytes"] == 9000
+    assert result["total_limit_bytes"] == 15000
+    assert result["total_messages"] == 10
+    board = controller.dashboard()
+    assert board["removed"]["latest"]["complete"] is True
+    assert board["removed"]["latest"]["kind"] == "unread"
+    assert board["removed"]["latest"]["count"] == 2
+    assert board["removed"]["latest"]["bytes"] == 3300
+    assert board["gmail_used_bytes"] == 9000
+    assert board["gmail_limit_bytes"] == 15000
+    assert board["scanned"] == 10
+    controller.save_owner_profile("1990-01-15", "+919876543210")
+    roster = controller.account_roster()
+    assert roster["accounts"][0]["size_bytes"] == 9000
+    assert roster["accounts"][0]["messages"] == 10
+    api.gone = False
+    read = controller.preview_read_state_folder("a@gmail.com", state="read")
+    assert read["count"] == 1
+    assert read["bytes"] == 800
+    deleted_read = controller.permanent_delete_read_state_folder("a@gmail.com", state="read", confirmed=True)
+    assert deleted_read["complete"] is True
+    assert "r1" in deleted_read["deleted"]
+
+
+def test_category_folders_can_be_scanned_and_the_saved_size_is_the_reduction(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+            self.batched: list[str] = []
+            self.gone = False
+
+        def list_messages(self, query, token, max_results):
+            self.queries.append(query)
+            if self.gone:
+                return {"messages": []}
+            return {"messages": [{"id": "promo"}]}
+
+        def get_messages(self, message_ids, message_format="metadata", metadata_headers=None):
+            raw = _raw(message_ids[0], ["CATEGORY_PROMOTIONS"])
+            raw["payload"]["headers"][0]["value"] = "Weekly deals"
+            raw["sizeEstimate"] = 4096
+            return [raw]
+
+        def batch_delete(self, message_ids):
+            self.batched.extend(message_ids)
+            self.gone = True
+            return {}
+
+        def get_profile(self):
+            return {"messagesTotal": 4}
+
+        def about_storage(self):
+            return {"storageQuota": {"limit": "15000", "usage": "6000", "usageInDrive": "1"}}
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES) + [MAIL_SCOPE],
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    overview_path = controller._overview_path("a@gmail.com")
+    overview_path.parent.mkdir(parents=True, exist_ok=True)
+    overview_path.write_text(
+        json.dumps(
+            {
+                "categories": {
+                    "promotions": {"count": 3, "bytes": 9000, "estimated": True},
+                    "updates": {"count": 2, "bytes": 1000},
+                    "trash": {"count": 1, "bytes": 50},
+                    "purchases": {"count": 1, "bytes": 20},
+                    "forums": {"count": 1, "bytes": 30},
+                    "social": {"count": 1, "bytes": 40},
+                }
+            }
+        ),
+        encoding="utf-8",
+    )
+    listed = controller.fetch_read_state("a@gmail.com", state="promotion")
+    assert listed["state"] == "promotions"
+    assert listed["messages"][0]["subject"] == "Weekly deals"
+    preview = controller.preview_read_state_folder("a@gmail.com", state="promotions")
+    assert preview["bytes"] == 4096
+    assert api.queries[0] == "category:promotions -in:trash -is:starred -is:important"
+    result = controller.permanent_delete_read_state_folder("a@gmail.com", state="promotions", confirmed=True)
+    assert result["complete"] is True
+    assert result["deleted"] == ["promo"]
+    saved = controller.dashboard()
+    assert saved["saved_bytes"] == 4096
+    assert saved["removed"]["latest"]["items"] == [{"content": "Promotions folder cleaned completely", "size_bytes": 4096}]
+    overview = json.loads(overview_path.read_text(encoding="utf-8"))
+    assert overview["categories"]["promotions"]["count"] == 0
+    assert overview["categories"]["promotions"]["bytes"] == 0
+    assert overview["categories"]["updates"]["bytes"] == 1000
+    for folder in ("updates", "trash", "purchases", "forums", "social"):
+        assert controller._read_state_query(folder)
 
 
 def test_delete_without_trash_retries_when_gmail_keeps_the_message(tmp_path: Path) -> None:

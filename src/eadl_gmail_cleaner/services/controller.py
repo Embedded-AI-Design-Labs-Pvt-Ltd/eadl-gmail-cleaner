@@ -48,6 +48,17 @@ from eadl_gmail_cleaner.services.activity import ActivityLog
 from eadl_gmail_cleaner.services.cloud_api import CloudApi
 from eadl_gmail_cleaner.services.demo_cloud import DemoCloud
 
+FOLDER_QUERIES = {
+    "unread": "is:unread -in:trash -is:starred -is:important",
+    "read": "-is:unread -in:trash -is:starred -is:important",
+    "updates": "category:updates -in:trash -is:starred -is:important",
+    "trash": "in:trash",
+    "purchases": "category:purchases -in:trash -is:starred -is:important",
+    "promotions": "category:promotions -in:trash -is:starred -is:important",
+    "forums": "category:forums -in:trash -is:starred -is:important",
+    "social": "category:social -in:trash -is:starred -is:important",
+}
+
 RESTORE_LIMITATION = (
     "Gmail does not let a third-party app put a message back with its original message id. "
     "Labels and thread placement can differ after a restore. "
@@ -86,6 +97,7 @@ class Controller:
         self._listed_messages: dict[str, dict[str, dict]] = {}
         self._deeper_page: dict[str, str | None] = {}
         self._state_page: dict[str, dict[str, str | None]] = {}
+        self._folder_plan: dict[tuple[str, str], dict] = {}
         self._large_message_cache: dict[str, list[dict]] = {}
         self._attachment_cache: dict[str, dict] = {}
         self._startup = evaluate_startup(package_dir, scan_root=scan_root if scan_root is not None else package_dir)
@@ -428,6 +440,14 @@ class Controller:
                 size_bytes = int(overview.get("total_bytes") or 0)
             if messages is None and overview and overview.get("scanned") is not None:
                 messages = int(overview.get("scanned") or 0)
+            if not measure:
+                latest = self.removal_summary(account["email"]).get("latest") or {}
+                if isinstance(latest, dict) and latest.get("total_size_bytes") is not None:
+                    size_bytes = int(latest["total_size_bytes"])
+                    if latest.get("total_limit_bytes") is not None:
+                        limit_bytes = int(latest["total_limit_bytes"])
+                if isinstance(latest, dict) and latest.get("total_messages") is not None:
+                    messages = int(latest["total_messages"])
             if measure:
                 try:
                     api = self._api(account["email"])
@@ -511,10 +531,40 @@ class Controller:
             "more": bool(self._deeper_page.get(account.email)),
         }
 
+    def _folder_key(self, state: str) -> str:
+        key = str(state or "").strip().lower()
+        if key == "promotion":
+            key = "promotions"
+        if key not in FOLDER_QUERIES:
+            raise ValueError("Choose a mail folder.")
+        return key
+
+    def _read_state_query(self, state: str) -> str:
+        return FOLDER_QUERIES[self._folder_key(state)]
+
+    def _clear_deleted_folder(self, email: str, state: str) -> None:
+        """Drop a fully deleted folder from the saved scan so the dashboard no longer counts it."""
+        path = self._overview_path(email)
+        if not path.exists():
+            return
+        try:
+            overview = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return
+        if not isinstance(overview, dict):
+            return
+        section = "filters" if state in {"unread", "read"} else "categories"
+        group = overview.get(section)
+        if isinstance(group, dict) and isinstance(group.get(state), dict):
+            group[state]["count"] = 0
+            group[state]["bytes"] = 0
+            group[state]["estimated"] = False
+        path.write_text(json.dumps(overview, indent=2), encoding="utf-8")
+
     def fetch_read_state(self, email: str | None = None, *, state: str, limit: int = 100, continue_scan: bool = False) -> dict:
-        """One page of unread or read mail that can be permanently deleted."""
-        if state not in {"unread", "read"}:
-            raise ValueError("Choose unread or read.")
+        """One page of a mail folder that can be permanently deleted."""
+        state = self._folder_key(state)
+        query = FOLDER_QUERIES[state]
         account = self._require_account(email)
         api = self._api(account.email)
         bounded = max(1, min(int(limit), 100))
@@ -522,8 +572,6 @@ class Controller:
         token = pages.get(state) if continue_scan else None
         if continue_scan and not token:
             return {"email": account.email, "state": state, "messages": [], "shown": 0, "more": False}
-        query = "is:unread" if state == "unread" else "-is:unread"
-        query = f"{query} -in:trash -is:starred -is:important"
         page = api.list_messages(query, token, bounded)
         ids = [str(item.get("id")) for item in (page.get("messages") or []) if item.get("id")]
         pages[state] = page.get("nextPageToken") or None
@@ -540,7 +588,10 @@ class Controller:
         self._remember_messages(account.email, rows)
         self.activity.write(
             "read_state_listed",
-            f"Listed {len(rows)} {state} message(s) for permanent delete. Starred and important mail stayed out of the list.",
+            (
+                f"Listed {len(rows)} message(s) from the {state} folder. "
+                + ("The list is the whole Trash folder." if state == "trash" else "Starred and important mail stayed out of the list.")
+            ),
             account=account.email,
         )
         return {
@@ -559,7 +610,144 @@ class Controller:
             "more": bool(pages.get(state)),
         }
 
-    def record_removal(self, email: str, *, kind: str, items: list[dict]) -> dict:
+    def preview_read_state_folder(self, email: str | None = None, *, state: str) -> dict:
+        """Count and measure every message in the folder, not only the visible page."""
+        state = self._folder_key(state)
+        account = self._require_account(email)
+        api = self._api(account.email)
+        query = self._read_state_query(state)
+        ids = collect_message_ids(api.list_messages, query=query, max_results=500)
+        seen: list[str] = []
+        known: set[str] = set()
+        for message_id in ids:
+            if message_id not in known:
+                known.add(message_id)
+                seen.append(message_id)
+        measured = 0
+        samples: list[dict] = []
+        for start in range(0, len(seen), 50):
+            chunk = seen[start : start + 50]
+            raws = api.get_messages(chunk, message_format="metadata", metadata_headers=["Subject", "From", "Date"]) if chunk else []
+            for raw in raws:
+                view = parse_gmail_message(
+                    raw,
+                    now=self.now(),
+                    large_message_bytes=self.settings.large_message_bytes,
+                    large_attachment_bytes=self.settings.large_attachment_bytes,
+                )
+                measured += int(view.size_bytes or 0)
+                if len(samples) < 20:
+                    subject = view.subject or "(no subject)"
+                    sender = view.sender or ""
+                    content = f"{subject} — {sender}" if sender else subject
+                    samples.append({"content": content, "size_bytes": int(view.size_bytes or 0)})
+        plan = {"ids": seen, "bytes": measured, "samples": samples}
+        self._folder_plan[(account.email, state)] = plan
+        return {"email": account.email, "state": state, "count": len(seen), "bytes": measured, "samples": samples}
+
+    def permanent_delete_read_state_folder(self, email: str | None = None, *, state: str, confirmed: bool) -> dict:
+        """Permanently delete one whole mail folder. Starred and important mail stay, except Trash which is removed entirely."""
+        if not confirmed:
+            raise ConfirmationRequired("The folder stays until you choose Yes to permanently delete it.")
+        state = self._folder_key(state)
+        account = self._require_account(email)
+        payload = self._token(account.email)
+        if not has_permanent_delete(payload.get("scopes")):
+            raise NeedsReconnect(PERMANENT_DELETE_REQUIRED)
+        plan = self._folder_plan.get((account.email, state))
+        if not plan:
+            preview = self.preview_read_state_folder(account.email, state=state)
+            plan = {"ids": self._folder_plan[(account.email, state)]["ids"], "bytes": preview["bytes"], "samples": preview["samples"]}
+        ids = list(plan["ids"])
+        api = self._api(account.email)
+        deleted: list[str] = []
+        if hasattr(api, "batch_delete"):
+            for start in range(0, len(ids), 1000):
+                chunk = ids[start : start + 1000]
+                api.batch_delete(chunk)
+                deleted.extend(chunk)
+        else:
+            for message_id in ids:
+                try:
+                    api.delete_message(message_id)
+                except MessageGone:
+                    pass
+                deleted.append(message_id)
+        remaining = collect_message_ids(api.list_messages, query=self._read_state_query(state), max_results=500, limit=1)
+        complete = not remaining
+        total_messages = self._mailbox_message_count(api)
+        total_size = None
+        total_limit = None
+        try:
+            if hasattr(api, "about_storage"):
+                snapshot = snapshot_from_drive_about(api.about_storage())
+                total_size = snapshot.total_used_bytes
+                total_limit = snapshot.total_limit_bytes
+        except Exception:
+            total_size = None
+            total_limit = None
+        self._forget_messages(account.email, ids)
+        if complete:
+            self._clear_deleted_folder(account.email, state)
+        self._folder_plan.pop((account.email, state), None)
+        self._state_page.setdefault(account.email, {})[state] = None
+        label = "cleaned completely" if complete else "delete started"
+        items = [{"content": f"{state.capitalize()} folder {label}", "size_bytes": int(plan["bytes"])}]
+        recorded = self.record_removal(
+            account.email,
+            kind=state,
+            items=items,
+            complete=complete,
+            folder_bytes=int(plan["bytes"]),
+            folder_count=len(ids),
+            total_size_bytes=total_size,
+            total_limit_bytes=total_limit,
+            total_messages=total_messages,
+        )
+        cache = self._load_roster_cache()
+        row = cache.get(account.email) if isinstance(cache.get(account.email), dict) else {}
+        if total_messages is not None:
+            row["messages"] = total_messages
+        if total_size is not None:
+            row["size_bytes"] = total_size
+        if total_limit is not None:
+            row["limit_bytes"] = total_limit
+        cache[account.email] = row
+        self._save_roster_cache(cache)
+        stayed = "The whole Trash folder was removed." if state == "trash" else "Starred and important mail stayed."
+        self.activity.write(
+            "folder_deleted",
+            (
+                f"Permanently deleted the complete {state} folder, {len(ids)} message(s), {int(plan['bytes'])} bytes. "
+                f"{'The folder is empty.' if complete else 'Some messages are still in that folder.'} "
+                f"Saved size {int(plan['bytes'])} bytes. {stayed}"
+            ),
+            account=account.email,
+        )
+        return {
+            "deleted": deleted,
+            "count": len(ids),
+            "bytes": int(plan["bytes"]),
+            "complete": complete,
+            "total_messages": total_messages,
+            "total_size_bytes": total_size,
+            "total_limit_bytes": total_limit,
+            "removed": recorded,
+        }
+
+    def record_removal(
+        self,
+        email: str,
+        *,
+        kind: str,
+        items: list[dict],
+        complete: bool = False,
+        folder_bytes: int | None = None,
+        folder_count: int | None = None,
+        total_size_bytes: int | None = None,
+        total_limit_bytes: int | None = None,
+        total_messages: int | None = None,
+    ) -> dict:
         """Remember size and content of mail that was permanently deleted on this computer."""
         account = self._require_account(email)
         cleaned = []
@@ -577,14 +765,21 @@ class Controller:
                 store = loaded
         current = store.get(account.email) if isinstance(store.get(account.email), dict) else {}
         batch_bytes = sum(item["size_bytes"] for item in cleaned)
+        batch_count = int(folder_count) if folder_count is not None else len(cleaned)
+        if folder_bytes is not None:
+            batch_bytes = int(folder_bytes)
         current["total_bytes"] = int(current.get("total_bytes") or 0) + batch_bytes
-        current["total_count"] = int(current.get("total_count") or 0) + len(cleaned)
+        current["total_count"] = int(current.get("total_count") or 0) + batch_count
         current["latest"] = {
             "kind": kind,
             "at": self.now().isoformat(),
             "bytes": batch_bytes,
-            "count": len(cleaned),
+            "count": batch_count,
+            "complete": bool(complete),
             "items": cleaned[:100],
+            "total_size_bytes": total_size_bytes,
+            "total_limit_bytes": total_limit_bytes,
+            "total_messages": total_messages,
         }
         store[account.email] = current
         path.write_text(json.dumps(store, indent=2), encoding="utf-8")
@@ -1311,12 +1506,21 @@ class Controller:
         else:
             savings = int((overview or {}).get("potential_savings_bytes") or 0)
             savings_estimated = bool((overview or {}).get("potential_savings_estimated"))
+        removed = self.removal_summary(active["email"] if active else None)
+        latest = removed.get("latest") if isinstance(removed.get("latest"), dict) else None
+        if latest and latest.get("total_size_bytes") is not None:
+            gmail_used = int(latest["total_size_bytes"])
+            if latest.get("total_limit_bytes") is not None:
+                gmail_limit = int(latest["total_limit_bytes"])
+        if latest and latest.get("total_messages") is not None:
+            scanned = int(latest["total_messages"])
         return {
             "accounts": len(accounts),
             "active_email": active["email"] if active else None,
             "scanned": scanned,
             "potential_savings_bytes": savings,
             "potential_savings_estimated": savings_estimated,
+            "saved_bytes": int(removed.get("total_bytes") or 0),
             "local_archive_bytes": local_bytes,
             "cloud_archive": cloud_label,
             "subscription": subscription_label,
@@ -1324,7 +1528,7 @@ class Controller:
             "gmail_limit_bytes": gmail_limit,
             "gmail_messages": scanned if overview or report else None,
             "configured": self.startup_status().ok,
-            "removed": self.removal_summary(active["email"] if active else None),
+            "removed": removed,
         }
 
     def privacy_text(self) -> str:
