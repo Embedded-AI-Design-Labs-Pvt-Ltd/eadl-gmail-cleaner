@@ -44,7 +44,7 @@ from eadl_gmail_cleaner import (
 from eadl_gmail_cleaner.errors import NeedsReconnect
 from eadl_gmail_cleaner.gmail.storage_monitor import GOOGLE_ONE_PLANS_URL
 from eadl_gmail_cleaner.oauth.scopes import GMAIL_ACCESS_REQUIRED, has_gmail_modify, has_permanent_delete
-from eadl_gmail_cleaner.services.controller import FOLDER_QUERIES
+from eadl_gmail_cleaner.services.controller import FOLDER_CHOICES, FOLDER_QUERIES, FOLDER_TITLES
 from eadl_gmail_cleaner.ui.theme import format_bytes, format_gigabytes
 
 NAV = [
@@ -67,6 +67,7 @@ NAV = [
 class _Worker(QThread):
     ok = Signal(object)
     err = Signal(str)
+    progress = Signal(object)
 
     def __init__(self, fn) -> None:
         super().__init__()
@@ -733,51 +734,60 @@ class MainWindow(QMainWindow):
     def _page_scanner(self) -> QWidget:
         page, layout = self._feature("Email category scanner")
         self.scan_progress = QProgressBar()
+        self.scan_progress.setRange(0, 100)
+        self.scan_progress.setValue(0)
+        self.scan_progress.setFormat("%p%")
         self.scan_status = QLabel("Scan has not been started.")
         self.scan_status.setWordWrap(True)
         self._scan_running = False
         self._scan_overview = None
         layout.addWidget(self.scan_status)
         layout.addWidget(self.scan_progress)
-        self.scan_table = self._scanner_table(["Category", "Messages", "Size"])
+        self.scan_table = self._scanner_table(["Category", "Messages", "Size", "Size impact"])
         layout.addWidget(self.scan_table)
-        self.filter_table = self._scanner_table(["Filter", "Messages", "Size"])
+        self.filter_table = self._scanner_table(["Filter", "Messages", "Size", "Size impact"])
         layout.addWidget(self.filter_table)
         layout.addWidget(self._title("Inbox folders"))
-        self.inbox_table = self._scanner_table(["Folder", "Messages", "Size"])
+        self.inbox_table = self._scanner_table(["Folder", "Messages", "Size", "Size impact"])
         self.inbox_table.setMaximumHeight(180)
         layout.addWidget(self.inbox_table)
+        layout.addWidget(self._title("Mailbox folders"))
+        self.mailbox_table = self._scanner_table(["Folder", "Messages", "Size", "Size impact"])
+        self.mailbox_table.setMaximumHeight(360)
+        layout.addWidget(self.mailbox_table)
+        layout.addWidget(self._title("Your folders"))
+        self.user_folder_table = self._scanner_table(["Folder", "Messages", "Size", "Size impact"])
+        self.user_folder_table.setMaximumHeight(180)
+        layout.addWidget(self.user_folder_table)
         button = QPushButton("Scan active account")
         button.setObjectName("primary")
         button.clicked.connect(self._run_scan)
         layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self._muted(
-            "Choose a folder and scan it. Select all covers the whole folder, including messages that are not on this page. "
-            "Permanently delete asks Yes or No. Yes removes that folder immediately. It does not go to Trash and cannot be restored. "
-            "Starred and important mail stay, except Trash, which removes the whole Trash folder. "
-            "The dashboard drops that folder's size and shows Saved size as the storage reduction."
+            "Scan active account shows a percent. At 100% the report shows the new sizes and the size impact since the previous scan. "
+            "Messages that remain can be ticked, then deleted or moved. "
+            "Choose a folder and scan it. Select all ticks the messages on this page. "
+            "Permanently delete asks Yes or No. Yes erases the messages in that folder. The folder stays, and its size becomes 0. "
+            "Erase listed folders does this for Inbox, Drafts, Sent, Trash, Important, Spam, Starred, Scheduled, All Mail, "
+            "the scanned folders, and folders you created. The messages do not go to Trash and cannot be restored."
         ))
         self.folder_choice = QComboBox()
-        for label, key in (
-            ("Updates", "updates"),
-            ("Promotions", "promotions"),
-            ("Purchases", "purchases"),
-            ("Inbox", "inbox"),
-            ("Unread", "unread"),
-            ("Read", "read"),
-            ("Trash", "trash"),
-            ("Forums", "forums"),
-            ("Social", "social"),
-        ):
+        for label, key in FOLDER_CHOICES:
             self.folder_choice.addItem(label, key)
         layout.addWidget(self.folder_choice)
         self.state_status = QLabel("Choose a folder and scan it.")
         self.state_status.setWordWrap(True)
+        self.folder_progress = QProgressBar()
+        self.folder_progress.setRange(0, 100)
+        self.folder_progress.setValue(0)
+        self.folder_progress.setFormat("%p%")
+        self.folder_progress.setVisible(False)
         self._state_rows = []
         self._state_kind = ""
         self._state_folder_selected = ""
         self._folder_preview = None
         layout.addWidget(self.state_status)
+        layout.addWidget(self.folder_progress)
         self.state_table = self._table(["", "Subject", "Sender", "Size", "Id"])
         layout.addWidget(self.state_table)
         state_row = QHBoxLayout()
@@ -786,6 +796,7 @@ class MainWindow(QMainWindow):
             ("More", lambda: self._run_read_state(self._state_kind or self._chosen_folder(), continue_scan=True), False),
             ("Select all", self._select_complete_folder, False),
             ("Move folder to Trash", self._move_complete_folder, False),
+            ("Move folder to this computer", self._move_folder_local, False),
             ("Permanently delete", self._delete_read_state, False),
         ):
             state_button = QPushButton(label)
@@ -793,6 +804,21 @@ class MainWindow(QMainWindow):
             state_button.clicked.connect(slot)
             state_row.addWidget(state_button)
         layout.addLayout(state_row)
+        selected_row = QHBoxLayout()
+        for label, slot in (
+            ("Delete selected", self._delete_selected_messages),
+            ("Move selected to Trash", self._move_selected_to_trash),
+            ("Move selected to this computer", self._move_selected_to_computer),
+        ):
+            selected_button = QPushButton(label)
+            selected_button.setObjectName("secondary")
+            selected_button.clicked.connect(slot)
+            selected_row.addWidget(selected_button)
+        layout.addLayout(selected_row)
+        erase_listed = QPushButton("Erase listed folders")
+        erase_listed.setObjectName("primary")
+        erase_listed.clicked.connect(self._erase_listed_folders)
+        layout.addWidget(erase_listed, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self._muted(
             "Deeper scan lists message ids and sizes for the active Gmail account, one page at a time. "
             "Select rows, then open them in Cleanup."
@@ -839,6 +865,7 @@ class MainWindow(QMainWindow):
         if saved:
             self._scan_overview = saved
             self._paint_scan(saved)
+            self._load_user_folders()
             return
         report = self.controller.last_report(active["email"])
         if report is not None:
@@ -849,28 +876,95 @@ class MainWindow(QMainWindow):
                 f"{data['attachment_count']} attachments · {len(data['errors'])} errors"
             )
             self._paint_scan(data)
+            self._load_user_folders()
             return
         if not self._scan_running and not getattr(self, "_defer_scan", False):
             self._run_scan()
+        self._load_user_folders()
+
+    def _load_user_folders(self) -> None:
+        if getattr(self, "_user_folder_running", False):
+            return
+        active = self.controller.active_account()
+        if not active:
+            return
+        self._user_folder_running = True
+        email = active["email"]
+
+        def finished(_rows) -> None:
+            self._user_folder_running = False
+            saved = self.controller.last_overview(email)
+            if isinstance(saved, dict):
+                self._scan_overview = saved
+                self._paint_scan(saved)
+
+        def failed(_message: str) -> None:
+            self._user_folder_running = False
+
+        self._user_folder_worker = _Worker(lambda: self.controller.refresh_user_folders(email))
+        self._user_folder_worker.ok.connect(finished)
+        self._user_folder_worker.err.connect(failed)
+        self._user_folder_worker.start()
 
     def _paint_scan(self, data: dict) -> None:
-        self.scan_status.setText(data.get("note") or f"{data.get('scanned', 0)} messages")
+        note = data.get("note") or f"{data.get('scanned', 0)} messages"
+        impact = data.get("size_impact_bytes")
+        if impact is None:
+            impact_text = ""
+        elif int(impact) > 0:
+            impact_text = f" Size impact: {format_bytes(int(impact))} smaller than the previous scan."
+        elif int(impact) < 0:
+            impact_text = f" Size impact: {format_bytes(abs(int(impact)))} larger than the previous scan."
+        else:
+            impact_text = " Size impact: 0 B."
+        self.scan_status.setText(f"{note}{impact_text}")
 
         def size_cell(stat: dict) -> str:
             if stat.get("bytes") is None:
-                return str(stat.get("error") or "Scan again")
+                return str(stat.get("error") or "Not measured")
             text = format_bytes(stat["bytes"])
             if stat.get("estimated"):
                 return f"~{text}"
             return text
 
+        def impact_cell(stat: dict) -> str:
+            value = stat.get("impact_bytes")
+            if value is None:
+                return "—"
+            amount = int(value)
+            if amount == 0:
+                return "0 B"
+            if amount > 0:
+                return f"−{format_bytes(amount)}"
+            return f"+{format_bytes(abs(amount))}"
+
         self._fill(
             self.scan_table,
-            [[name, f"{int(stat['count']):,}", size_cell(stat)] for name, stat in data["categories"].items()],
+            [
+                [name, f"{int(stat['count']):,}", size_cell(stat), impact_cell(stat)]
+                for name, stat in data["categories"].items()
+            ],
         )
+        filter_labels = {
+            "unread": "Unread",
+            "read": "Read",
+            "large_message": "Large emails",
+            "large_attachment": "Large attachments",
+        }
+
+        def filter_label(name: str, stat: dict) -> str:
+            label = filter_labels.get(name, name)
+            floor = stat.get("minimum_bytes")
+            if name in ("large_message", "large_attachment") and floor:
+                return f"{label} over {format_bytes(floor)}"
+            return label
+
         self._fill(
             self.filter_table,
-            [[name, f"{int(stat['count']):,}", size_cell(stat)] for name, stat in data["filters"].items()],
+            [
+                [filter_label(name, stat), f"{int(stat['count']):,}", size_cell(stat), impact_cell(stat)]
+                for name, stat in data["filters"].items()
+            ],
         )
         folder_rows = []
         for key, label in (
@@ -879,38 +973,95 @@ class MainWindow(QMainWindow):
             ("purchases", "Purchases"),
         ):
             stat = (data.get("categories") or {}).get(key) or {"count": 0, "bytes": None}
-            folder_rows.append([label, f"{int(stat.get('count') or 0):,}", size_cell(stat)])
+            folder_rows.append([label, f"{int(stat.get('count') or 0):,}", size_cell(stat), impact_cell(stat)])
         inbox = data.get("inbox") if isinstance(data.get("inbox"), dict) else {"count": 0, "bytes": None}
-        folder_rows.append(["Inbox", f"{int(inbox.get('count') or 0):,}", size_cell(inbox)])
+        folder_rows.append(["Inbox", f"{int(inbox.get('count') or 0):,}", size_cell(inbox), impact_cell(inbox)])
         if hasattr(self, "inbox_table"):
             self._fill(self.inbox_table, folder_rows)
+        if not hasattr(self, "user_folder_table"):
+            return
+        user_rows = []
+        for item in data.get("user_folders") or []:
+            user_rows.append(
+                [
+                    item.get("name") or "Folder",
+                    f"{int(item.get('count') or 0):,}",
+                    size_cell(item),
+                    impact_cell(item),
+                ]
+            )
+        if hasattr(self, "user_folder_table"):
+            self._fill(self.user_folder_table, user_rows)
+        self._paint_mailbox_folders(data, size_cell, impact_cell)
+        self._fill_folder_choice(data)
+
+    def _paint_mailbox_folders(self, data: dict, size_cell, impact_cell=None) -> None:
+        if not hasattr(self, "mailbox_table"):
+            return
+        mailboxes = data.get("mailboxes") if isinstance(data.get("mailboxes"), dict) else {}
+        categories = data.get("categories") if isinstance(data.get("categories"), dict) else {}
+        inbox = data.get("inbox") if isinstance(data.get("inbox"), dict) else {}
+        rows = []
+        for key in ("inbox", "drafts", "sent", "trash", "important", "spam", "starred", "scheduled", "all"):
+            stat = mailboxes.get(key) if isinstance(mailboxes.get(key), dict) else {}
+            if key == "inbox" and stat.get("bytes") is None and inbox:
+                stat = {**inbox, "count": stat.get("count", inbox.get("count"))}
+            if key in {"trash", "spam"} and stat.get("bytes") is None and isinstance(categories.get(key), dict):
+                stat = {**categories[key], "count": stat.get("count", categories[key].get("count"))}
+            if not stat:
+                stat = {"count": 0, "bytes": None}
+            impact = impact_cell(stat) if impact_cell else "—"
+            rows.append([FOLDER_TITLES.get(key, key), f"{int(stat.get('count') or 0):,}", size_cell(stat), impact])
+        self._fill(self.mailbox_table, rows)
+
+    def _reload_folder_sizes(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            return
+        saved = self.controller.last_overview(active["email"])
+        if isinstance(saved, dict):
+            self._scan_overview = saved
+            self._paint_scan(saved)
 
     def _run_scan(self, *, open_dashboard: bool = False) -> None:
         if self._scan_running:
             return
         self._scan_running = True
-        self.scan_status.setText("Reading Gmail labels…")
-        self.scan_progress.setRange(0, 0)
+        self.scan_status.setText("Reading Gmail labels… 0%")
+        self.scan_progress.setRange(0, 100)
+        self.scan_progress.setValue(0)
+
+        def job() -> dict:
+            return self.controller.category_overview(progress=lambda payload: self._worker.progress.emit(payload))
 
         def finished(result: dict) -> None:
             self._scan_running = False
             self._scan_overview = result
-            self.scan_progress.setRange(0, 1)
-            self.scan_progress.setValue(1)
+            self.scan_progress.setValue(100)
             self._paint_scan(result)
+            self.scan_status.setText(f"Scan is 100% complete. {self.scan_status.text()}")
+            self._show_scanned_large_mail()
             if open_dashboard:
                 self._show_feature("dashboard")
 
         def failed(message: str) -> None:
             self._scan_running = False
-            self.scan_progress.setRange(0, 1)
             self.scan_progress.setValue(0)
             self.scan_status.setText(message)
 
-        self._worker = _Worker(lambda: self.controller.category_overview())
+        self._worker = _Worker(job)
+        self._worker.progress.connect(self._show_scan_progress)
         self._worker.ok.connect(finished)
         self._worker.err.connect(failed)
         self._worker.start()
+
+    def _show_scan_progress(self, payload) -> None:
+        if not isinstance(payload, dict):
+            self.scan_status.setText(str(payload))
+            return
+        percent = max(0, min(100, int(payload.get("percent") or 0)))
+        self.scan_progress.setValue(percent)
+        self.scan_status.setText(str(payload.get("text") or f"Scanning… {percent}%"))
 
     def _run_deeper(self, *, continue_scan: bool) -> None:
         active = self.controller.active_account()
@@ -1029,7 +1180,7 @@ class MainWindow(QMainWindow):
         return str(self.folder_choice.currentData() or "unread")
 
     def _run_read_state(self, state: str, *, continue_scan: bool) -> None:
-        if state not in FOLDER_QUERIES:
+        if state not in FOLDER_QUERIES and not str(state).startswith("user:"):
             self.state_status.setText("Choose a folder, then scan it.")
             return
         active = self.controller.active_account()
@@ -1068,60 +1219,85 @@ class MainWindow(QMainWindow):
         if not append:
             self._measure_folder(self._state_kind)
 
-    def _measure_folder(self, kind: str) -> None:
-        self._folder_preview_worker = _Worker(lambda: self.controller.preview_read_state_folder(state=kind))
-
-        def finished(preview: dict) -> None:
-            if self._state_kind != kind:
-                return
-            self._folder_preview = preview
-            self.state_status.setText(
-                f"{kind.capitalize()} scanned: {int(preview['count']):,} message(s), "
-                f"{format_gigabytes(preview['bytes'], estimated=bool(preview.get('estimated')))}. "
-                "Select all, then Permanently delete, to remove the whole folder."
+    def _known_folder(self, kind: str) -> dict:
+        overview = self._scan_overview if isinstance(getattr(self, "_scan_overview", None), dict) else None
+        active = self.controller.active_account()
+        if overview is None and active:
+            overview = self.controller.last_overview(active["email"]) or {}
+        overview = overview or {}
+        if kind in {"unread", "read"}:
+            stat = (overview.get("filters") or {}).get(kind) or {}
+        elif kind == "inbox":
+            stat = overview.get("inbox") if isinstance(overview.get("inbox"), dict) else {}
+        elif str(kind).startswith("user:"):
+            label_id = str(kind).split(":", 1)[1]
+            stat = next(
+                (item for item in (overview.get("user_folders") or []) if str(item.get("id") or "") == label_id),
+                {},
             )
+        else:
+            stat = (overview.get("categories") or {}).get(kind) or (overview.get("mailboxes") or {}).get(kind) or {}
+        if not isinstance(stat, dict):
+            stat = {}
+        names = FOLDER_TITLES
+        return {
+            "state": kind,
+            "name": str(stat.get("name") or names.get(kind) or kind),
+            "count": int(stat.get("count") or 0),
+            "bytes": stat.get("bytes"),
+            "estimated": bool(stat.get("estimated")),
+        }
 
-        self._folder_preview_worker.ok.connect(finished)
-        self._folder_preview_worker.err.connect(lambda message: self.state_status.setText(message))
-        self._folder_preview_worker.start()
+    def _fill_folder_choice(self, data: dict) -> None:
+        if not hasattr(self, "folder_choice"):
+            return
+        current = self.folder_choice.currentData()
+        self.folder_choice.blockSignals(True)
+        self.folder_choice.clear()
+        for label, key in FOLDER_CHOICES:
+            self.folder_choice.addItem(label, key)
+        for item in data.get("user_folders") or []:
+            self.folder_choice.addItem(str(item.get("name") or "Folder"), f"user:{item.get('id')}")
+        index = self.folder_choice.findData(current)
+        if index >= 0:
+            self.folder_choice.setCurrentIndex(index)
+        self.folder_choice.blockSignals(False)
+
+    def _show_folder_progress(self, payload) -> None:
+        self.folder_progress.setVisible(True)
+        if isinstance(payload, dict):
+            self.folder_progress.setValue(max(0, min(100, int(payload.get("percent") or 0))))
+            self.state_status.setText(str(payload.get("text") or ""))
+            if int(payload.get("percent") or 0) >= 100:
+                self._reload_folder_sizes()
+            return
+        self.state_status.setText(str(payload))
+
+    def _measure_folder(self, kind: str) -> None:
+        preview = self._known_folder(kind)
+        self._folder_preview = preview
+        size = "not measured" if preview["bytes"] is None else format_gigabytes(preview["bytes"], estimated=preview["estimated"])
+        self.state_status.setText(
+            f"{kind.capitalize()} has {preview['count']:,} message(s), {size}. "
+            "Permanently delete, Move folder to Trash, or Move folder to this computer acts on that whole folder."
+        )
 
     def _select_complete_folder(self) -> None:
-        if self._state_kind not in FOLDER_QUERIES:
+        if self._state_kind not in FOLDER_QUERIES and not str(self._state_kind).startswith("user:"):
             self.state_status.setText("Scan a folder first.")
             return
         self._set_checks(self.state_table, True)
-        kind = self._state_kind
-        self._state_folder_selected = kind
-        stay = "" if kind == "trash" else " Starred and important mail stay."
-        if isinstance(self._folder_preview, dict) and self._folder_preview.get("state") == kind:
-            preview = self._folder_preview
-            self.state_status.setText(
-                f"Complete {kind} folder selected: {int(preview['count']):,} message(s), "
-                f"{format_gigabytes(preview['bytes'], estimated=bool(preview.get('estimated')))}. "
-                f"Permanently delete removes that whole folder.{stay}"
-            )
-            return
-        self.state_status.setText(f"Reading the complete {kind} folder and its size…")
-        self._folder_preview_worker = _Worker(lambda: self.controller.preview_read_state_folder(state=kind))
-
-        def finished(preview: dict) -> None:
-            if self._state_folder_selected != kind:
-                return
-            self._folder_preview = preview
-            self.state_status.setText(
-                f"Complete {kind} folder selected: {int(preview['count']):,} message(s), "
-                f"{format_gigabytes(preview['bytes'], estimated=bool(preview.get('estimated')))}. "
-                "Permanently delete removes that whole folder. Starred and important mail stay."
-            )
-
-        self._folder_preview_worker.ok.connect(finished)
-        self._folder_preview_worker.err.connect(lambda message: self.state_status.setText(message))
-        self._folder_preview_worker.start()
+        kind = self._state_kind or self._chosen_folder()
+        checked = len(self._checked_ids(self.state_table, 4))
+        self.state_status.setText(
+            f"{checked:,} remaining message(s) in {FOLDER_TITLES.get(kind, kind)} are selected. "
+            "Delete selected removes them permanently. Move selected to Trash or to this computer moves only those messages."
+        )
 
     def _delete_read_state(self) -> None:
-        if self._state_folder_selected in FOLDER_QUERIES and self._state_folder_selected == self._state_kind:
-            self._delete_complete_folder(self._state_kind)
-            return
+        self._delete_complete_folder(self._chosen_folder())
+
+    def _delete_selected_messages(self) -> None:
         active = self.controller.active_account()
         ids = self._checked_ids(self.state_table, 4)
         rows = {item["id"]: item for item in self._state_rows}
@@ -1156,19 +1332,116 @@ class MainWindow(QMainWindow):
             return self.controller.permanent_delete(email, ids, confirmed=True, require_trash=False)
 
         def finished(result: dict) -> None:
-            self._show_removal(email, kind, ids, rows, result, content_key="subject")
+            gone = set(result.get("deleted") or []) | set(result.get("already_gone") or [])
+            items = []
+            for message_id in ids:
+                if message_id not in gone:
+                    continue
+                row = rows.get(message_id) or {}
+                subject = row.get("subject") or "(no subject)"
+                sender = row.get("sender") or ""
+                content = f"{subject} — {sender}" if sender else subject
+                items.append({"content": content, "size_bytes": row.get("size_bytes") or 0})
+            if items:
+                self.controller.record_removal(email, kind=kind, items=items)
+            self._drop_listed_messages(gone)
+            removed = sum(int(item["size_bytes"]) for item in items)
+            self.state_status.setText(
+                f"Deleted {len(gone):,} selected message(s), {format_bytes(removed)}. "
+                "They did not go to Trash. The messages still listed can be selected again."
+            )
 
         self.state_status.setText(f"Permanently deleting the selected {kind} mail…")
+        self.folder_progress.setVisible(True)
+        self.folder_progress.setValue(0)
         self._state_delete_worker = _Worker(job)
         self._state_delete_worker.ok.connect(finished)
         self._state_delete_worker.err.connect(lambda message: QMessageBox.warning(self, "Delete selected", message))
         self._state_delete_worker.start()
 
-    def _move_complete_folder(self) -> None:
-        kind = self._state_folder_selected if self._state_folder_selected in FOLDER_QUERIES else self._state_kind
-        if kind not in FOLDER_QUERIES:
-            self.state_status.setText("Scan a folder first, then move it.")
+    def _selected_message_ids(self) -> tuple[dict | None, list[str]]:
+        active = self.controller.active_account()
+        ids = self._checked_ids(self.state_table, 4)
+        if not active or not ids:
+            self.state_status.setText("Scan a folder, tick the messages that remain, then delete or move them.")
+            return None, []
+        return active, ids
+
+    def _drop_listed_messages(self, gone: set[str]) -> None:
+        self._state_rows = [item for item in self._state_rows if item.get("id") not in gone]
+        self._fill(
+            self.state_table,
+            [
+                ["", item.get("subject") or "(no subject)", item.get("sender") or "", format_bytes(item.get("size_bytes") or 0), item["id"]]
+                for item in self._state_rows
+            ],
+            check_column=0,
+        )
+
+    def _move_selected_to_trash(self) -> None:
+        active, ids = self._selected_message_ids()
+        if not active:
             return
+        answer = QMessageBox.question(
+            self,
+            "Move selected to Trash",
+            f"Move {len(ids):,} selected message(s) to Trash?\n\n"
+            "Yes moves only the ticked messages. Gmail can restore Trash for about 30 days.\n"
+            "No leaves them where they are.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._move_selected(active["email"], ids, "trash")
+
+    def _move_selected_to_computer(self) -> None:
+        active, ids = self._selected_message_ids()
+        if not active:
+            return
+        answer = QMessageBox.question(
+            self,
+            "Move selected to this computer",
+            f"Save {len(ids):,} selected message(s) on this computer and remove them from Gmail?\n\n"
+            "Yes keeps a file you can restore from Local archive. The Gmail copy is erased and does not go to Trash.\n"
+            "No leaves them where they are.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        email = active["email"]
+        try:
+            self._ensure_permanent_delete(email)
+        except Exception as exc:
+            QMessageBox.warning(self, "Move to this computer", str(exc))
+            return
+        self._move_selected(email, ids, "local")
+
+    def _move_selected(self, email: str, ids: list[str], destination: str) -> None:
+        def job(report) -> dict:
+            return self.controller.move_selected_messages(
+                email, ids, confirmed=True, destination=destination, progress=report
+            )
+
+        def finished(result: dict) -> None:
+            moved = set(result.get("moved") or [])
+            self._drop_listed_messages(moved)
+            self.folder_progress.setValue(100)
+            if destination == "trash":
+                self.state_status.setText(
+                    f"Moved {len(moved):,} selected message(s) to Trash. They can be restored for about 30 days."
+                )
+            else:
+                self.state_status.setText(
+                    f"Saved {len(moved):,} selected message(s) on this computer and removed them from Gmail."
+                )
+
+        label = "Trash" if destination == "trash" else "this computer"
+        self._start_folder_job(f"Moving the selected messages to {label}… 0%", job, finished)
+
+    def _move_complete_folder(self) -> None:
+        kind = self._chosen_folder()
         if kind == "trash":
             self.state_status.setText("Trash is already the Trash folder.")
             return
@@ -1176,26 +1449,19 @@ class MainWindow(QMainWindow):
         if not active:
             self.state_status.setText("Connect a Gmail account before moving a folder.")
             return
-        preview = self._folder_preview if isinstance(self._folder_preview, dict) and self._folder_preview.get("state") == kind else None
-        if preview is None:
-            self.state_status.setText(f"Reading the complete {kind} folder and its size…")
-            self._folder_preview_worker = _Worker(lambda: self.controller.preview_read_state_folder(state=kind))
-            self._folder_preview_worker.ok.connect(self._confirm_move_folder)
-            self._folder_preview_worker.err.connect(lambda message: self.state_status.setText(message))
-            self._folder_preview_worker.start()
-            return
-        self._confirm_move_folder(preview)
+        self._confirm_move_folder(self._known_folder(kind))
 
     def _confirm_move_folder(self, preview: dict) -> None:
         kind = str(preview.get("state") or self._state_kind)
+        title = str(preview.get("name") or kind)
         count = int(preview.get("count") or 0)
-        if count == 0:
-            self.state_status.setText(f"The {kind} folder is already empty.")
+        if count == 0 and preview.get("bytes") == 0:
+            self.state_status.setText(f"The {title} folder is already empty.")
             return
         answer = QMessageBox.question(
             self,
             "Move to Trash",
-            f"Move the complete {kind} folder to Trash?\n\n"
+            f"Move the messages in {title} to Trash?\n\n"
             f"{count:,} message(s), {format_gigabytes(preview.get('bytes') or 0, estimated=bool(preview.get('estimated')))}.\n\n"
             "Yes moves that folder out of the inbox. Gmail can restore Trash for about 30 days. "
             "Starred and important mail stay. The inbox size on the dashboard drops by this folder.\n"
@@ -1209,10 +1475,13 @@ class MainWindow(QMainWindow):
         if not active:
             return
 
-        def job() -> dict:
-            return self.controller.move_read_state_folder(active["email"], state=kind, confirmed=True)
+        def job(report) -> dict:
+            return self.controller.move_folder_to_trash(active["email"], state=kind, confirmed=True, progress=report)
 
         def finished(result: dict) -> None:
+            if not result.get("complete"):
+                self.state_status.setText(result.get("stopped") or "This folder is not finished. Run it again to continue.")
+                return
             self._state_rows = []
             self._state_folder_selected = ""
             self._folder_preview = None
@@ -1226,44 +1495,93 @@ class MainWindow(QMainWindow):
                     "Nothing was permanently deleted. Restore it from Trash within about 30 days if you still need it."
                 )
 
-        self.state_status.setText(f"Moving the complete {kind} folder to Trash…")
-        self._state_move_worker = _Worker(job)
-        self._state_move_worker.ok.connect(finished)
-        self._state_move_worker.err.connect(lambda message: QMessageBox.warning(self, "Move to Trash", message))
-        self._state_move_worker.start()
+        self._start_folder_job(f"Moving the messages in {title} to Trash… 0%", job, finished)
+
+    def _move_folder_local(self) -> None:
+        kind = self._chosen_folder()
+        active = self.controller.active_account()
+        if not active:
+            self.state_status.setText("Connect a Gmail account before moving a folder.")
+            return
+        preview = self._known_folder(kind)
+        count = int(preview.get("count") or 0)
+        if count == 0 and preview.get("bytes") == 0:
+            self.state_status.setText(f"The {kind} folder is already empty.")
+            return
+        size = "not measured" if preview.get("bytes") is None else format_gigabytes(preview.get("bytes") or 0, estimated=bool(preview.get("estimated")))
+        answer = QMessageBox.question(
+            self,
+            "Move to this computer",
+            f"Move the complete {kind} folder onto this computer?\n\n"
+            f"{count:,} message(s), {size}.\n\n"
+            "Yes saves each message on this computer, then removes it from Gmail. "
+            "Open Restore and choose a folder to copy a saved message back out as a file. "
+            "That does not put the original message back into Gmail.\n"
+            "No leaves the folder in Gmail.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        email = active["email"]
+        try:
+            self._ensure_permanent_delete(email)
+        except Exception as exc:
+            QMessageBox.warning(self, "Move to this computer", str(exc))
+            return
+
+        def job(report) -> dict:
+            return self.controller.move_folder_to_local(email, state=kind, confirmed=True, progress=report)
+
+        def finished(result: dict) -> None:
+            if not result.get("complete"):
+                self.state_status.setText(result.get("stopped") or "This folder is not finished. Run it again to continue.")
+                return
+            self._show_feature("restore")
+            if hasattr(self, "local_status"):
+                self.local_status.setText(
+                    f"Saved the {kind} folder on this computer and removed it from Gmail. "
+                    "Choose a file below, then Restore selected file."
+                )
+
+        self._start_folder_job(f"Saving the {kind} folder on this computer, then removing it from Gmail…", job, finished)
+
+    def _start_folder_job(self, status: str, call, finished) -> None:
+        self.folder_progress.setVisible(True)
+        self.folder_progress.setValue(0)
+        self.state_status.setText(status)
+
+        def job() -> dict:
+            return call(lambda text: self._folder_worker.progress.emit(text))
+
+        self._folder_worker = _Worker(job)
+        self._folder_worker.progress.connect(self._show_folder_progress)
+        self._folder_worker.ok.connect(finished)
+        self._folder_worker.err.connect(lambda message: self.state_status.setText(message))
+        self._folder_worker.start()
 
     def _delete_complete_folder(self, kind: str) -> None:
         active = self.controller.active_account()
         if not active:
             self.state_status.setText("Connect a Gmail account before deleting a folder.")
             return
-        preview = self._folder_preview if isinstance(self._folder_preview, dict) and self._folder_preview.get("state") == kind else None
-        if preview is None:
-            self.state_status.setText(f"Reading the complete {kind} folder and its size…")
-            self._folder_preview_worker = _Worker(lambda: self.controller.preview_read_state_folder(state=kind))
-            self._folder_preview_worker.ok.connect(self._confirm_complete_folder)
-            self._folder_preview_worker.err.connect(lambda message: self.state_status.setText(message))
-            self._folder_preview_worker.start()
-            return
-        self._confirm_complete_folder(preview)
+        self._confirm_complete_folder(self._known_folder(kind))
 
     def _confirm_complete_folder(self, preview: dict) -> None:
         kind = str(preview.get("state") or self._state_kind)
+        title = str(preview.get("name") or kind)
         count = int(preview.get("count") or 0)
-        if count == 0:
-            self.state_status.setText(f"The {kind} folder is already empty.")
+        if count == 0 and preview.get("bytes") == 0:
+            self.state_status.setText(f"The {title} folder is already empty.")
             return
         answer = QMessageBox.question(
             self,
-            "Permanently delete",
-            f"Permanently delete the complete {kind} folder?\n\n"
+            "Erase folder contents",
+            f"Erase the messages in {title}?\n\n"
             f"{count:,} message(s), {format_gigabytes(preview.get('bytes') or 0, estimated=bool(preview.get('estimated')))}.\n\n"
-            + (
-                "Yes removes the whole Trash folder now. It cannot be restored.\n"
-                if kind == "trash"
-                else "Yes removes that whole folder now. Starred and important mail stay. It does not go to Trash and cannot be restored.\n"
-            )
-            + "No leaves the folder where it is.",
+            "Yes erases the messages. The folder stays, and its size becomes 0 when this reaches 100%. "
+            "The messages do not go to Trash and cannot be restored.\n"
+            "No leaves the messages where they are.",
             QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
             QMessageBox.StandardButton.No,
         )
@@ -1279,21 +1597,67 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Permanently delete", str(exc))
             return
 
-        def job() -> dict:
-            return self.controller.permanent_delete_read_state_folder(email, state=kind, confirmed=True)
+        def job(report) -> dict:
+            return self.controller.clear_folder(email, state=kind, confirmed=True, progress=report)
 
-        def finished(_result: dict) -> None:
+        def finished(result: dict) -> None:
+            if not result.get("complete"):
+                self.state_status.setText(result.get("stopped") or "This folder is not finished. Run it again to continue.")
+                return
+            self.folder_progress.setVisible(True)
+            self.folder_progress.setValue(100)
+            active = self.controller.active_account()
+            saved = self.controller.last_overview(active["email"]) if active else None
+            if isinstance(saved, dict):
+                self._scan_overview = saved
+                self._paint_scan(saved)
             self._state_rows = []
-            self._state_folder_selected = ""
-            self._folder_preview = None
             self._fill(self.state_table, [])
-            self._show_feature("dashboard")
+            self.state_status.setText(f"{title} is 100% complete. The folder is still there and its size is 0.")
 
-        self.state_status.setText(f"Permanently deleting the complete {kind} folder…")
-        self._state_delete_worker = _Worker(job)
-        self._state_delete_worker.ok.connect(finished)
-        self._state_delete_worker.err.connect(lambda message: QMessageBox.warning(self, "Permanently delete", message))
-        self._state_delete_worker.start()
+        self._start_folder_job(f"Erasing {title}… 0%", job, finished)
+
+    def _erase_listed_folders(self) -> None:
+        active = self.controller.active_account()
+        if not active:
+            self.state_status.setText("Connect a Gmail account before erasing folders.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Erase folder contents",
+            "Erase the messages in Inbox, Drafts, Sent, Trash, Important, Spam, Starred, Scheduled, All Mail, "
+            "the scanned folders, and folders you created?\n\n"
+            "Yes erases the messages. Each folder stays, and its size becomes 0 when that folder reaches 100%. "
+            "The messages do not go to Trash and cannot be restored.\n"
+            "No leaves the messages where they are.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        email = active["email"]
+        try:
+            self._ensure_permanent_delete(email)
+        except Exception as exc:
+            QMessageBox.warning(self, "Permanently delete", str(exc))
+            return
+
+        def job(report) -> dict:
+            return self.controller.clear_requested_folders(email, confirmed=True, progress=report)
+
+        def finished(result: dict) -> None:
+            self._reload_folder_sizes()
+            self.folder_progress.setVisible(True)
+            if not result.get("complete"):
+                self.state_status.setText(result.get("stopped") or "This erase stopped. Run Erase listed folders again to continue.")
+                return
+            self.folder_progress.setValue(100)
+            self.state_status.setText(
+                "100% complete. Inbox, Drafts, Sent, Trash, Important, Spam, Starred, Scheduled, All Mail, "
+                "the scanned folders, and your folders are still there, and their size is 0."
+            )
+
+        self._start_folder_job("Erasing folder contents… 0%", job, finished)
 
     def _show_removal(self, email: str, kind: str, ids: list[str], rows: dict, result: dict, *, content_key: str) -> None:
         gone = set(result.get("deleted") or []) | set(result.get("already_gone") or [])
@@ -1357,6 +1721,18 @@ class MainWindow(QMainWindow):
         layout.addLayout(actions)
         return page
 
+    def _show_scanned_large_mail(self) -> None:
+        large = self.controller.peek_large_messages()
+        if large is not None and hasattr(self, "large_table"):
+            self._large_rows = large
+            self._large_running = False
+            self._paint_large(large)
+        attachments = self.controller.peek_attachment_candidates()
+        if attachments is not None and hasattr(self, "attach_table"):
+            self._attachment_payload = attachments
+            self._attachment_running = False
+            self._paint_attachments(attachments)
+
     def _refresh_large(self) -> None:
         active = self.controller.active_account()
         if not active:
@@ -1386,7 +1762,7 @@ class MainWindow(QMainWindow):
         self._large_worker.start()
 
     def _paint_large(self, rows: list[dict]) -> None:
-        minimum = format_bytes(self.controller.settings.large_message_bytes)
+        minimum = format_bytes(self.controller.large_message_floor())
         if rows:
             self.large_status.setText(f"{len(rows)} email(s) larger than {minimum}.")
         else:
@@ -1584,7 +1960,7 @@ class MainWindow(QMainWindow):
         self._attachment_worker.start()
 
     def _paint_attachments(self, payload: dict) -> None:
-        minimum = format_bytes(self.controller.settings.large_attachment_bytes)
+        minimum = format_bytes(payload.get("minimum_bytes") or self.controller.attachment_floor())
         rows = []
         for item in payload["attachments"]:
             rows.append(["", item["filename"], format_bytes(item["size_bytes"]), item["sender"], item["subject"], item.get("date") or "", item["message_id"]])
@@ -2272,8 +2648,11 @@ class MainWindow(QMainWindow):
         header.setSectionResizeMode(0, QHeaderView.ResizeMode.Stretch)
         header.setSectionResizeMode(1, QHeaderView.ResizeMode.Fixed)
         header.setSectionResizeMode(2, QHeaderView.ResizeMode.Fixed)
-        table.setColumnWidth(1, 130)
-        table.setColumnWidth(2, 220)
+        table.setColumnWidth(1, 110)
+        table.setColumnWidth(2, 140)
+        if table.columnCount() > 3:
+            header.setSectionResizeMode(3, QHeaderView.ResizeMode.Fixed)
+            table.setColumnWidth(3, 140)
         header.setMinimumSectionSize(90)
         table.setTextElideMode(Qt.TextElideMode.ElideNone)
         return table

@@ -12,6 +12,26 @@ def extension_of(filename: str) -> str:
     return suffix
 
 
+def gmail_larger_than(num_bytes: int) -> str:
+    """Gmail's larger: operator. A whole number of megabytes is written as 5M, which Gmail accepts."""
+    number = int(num_bytes)
+    if number > 0 and number % 1_000_000 == 0:
+        return f"larger:{number // 1_000_000}M"
+    if number > 0 and number % 1_000 == 0:
+        return f"larger:{number // 1_000}K"
+    return f"larger:{number}"
+
+
+def search_floors(preferred: int) -> list[int]:
+    """Try the saved size first. If that matches nothing, try the next sizes that still mean large mail."""
+    chosen = int(preferred)
+    floors = [chosen] if chosen > 0 else []
+    for step in (1_000_000, 500_000):
+        if chosen > step:
+            floors.append(step)
+    return floors or [max(chosen, 0)]
+
+
 def attachment_search_query(extensions: list[str], minimum_bytes: int) -> str:
     """Gmail search for messages that are large and have a matching filename."""
     names = []
@@ -20,7 +40,7 @@ def attachment_search_query(extensions: list[str], minimum_bytes: int) -> str:
         if token:
             names.append(f"filename:{token}")
     clause = "(" + " OR ".join(names) + ")" if names else "has:attachment"
-    return f"larger:{int(minimum_bytes)} {clause} -in:trash"
+    return f"{gmail_larger_than(minimum_bytes)} {clause} -in:trash"
 
 
 def matching_attachments(

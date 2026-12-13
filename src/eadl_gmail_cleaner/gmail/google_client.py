@@ -6,6 +6,7 @@ and is limited to messages the caller has already confirmed are in Trash.
 
 from __future__ import annotations
 
+import base64
 import re
 import time
 
@@ -75,7 +76,8 @@ class GoogleGmailService:
         self._gmail = build("gmail", "v1", credentials=credentials, cache_discovery=False)
         self._drive = build("drive", "v3", credentials=credentials, cache_discovery=False)
         self._sleep = sleep or time.sleep
-        self._pacer = QuotaPacer(sleep=self._sleep)
+        # Stay well under the per-user ceiling. A batch of 50 gets at once is what makes Gmail return 403.
+        self._pacer = QuotaPacer(units_per_second=80, sleep=self._sleep)
 
     def list_messages(self, query: str, page_token: str | None, max_results: int) -> dict:
         def call():
@@ -133,10 +135,27 @@ class GoogleGmailService:
             raise_if_batch_failed(failures, len(found_now), len(chunk))
             found.update(found_now)
 
-        for start in range(0, len(ordered), 50):
-            chunk = ordered[start : start + 50]
-            with_retry(lambda chunk=chunk: one_chunk(chunk), sleep=self._sleep, attempts=6)
+        for start in range(0, len(ordered), 5):
+            chunk = ordered[start : start + 5]
+            with_retry(lambda chunk=chunk: one_chunk(chunk), sleep=self._sleep, attempts=8)
         return [found[message_id] for message_id in ordered if message_id in found]
+
+    def get_raw_message(self, message_id: str) -> bytes:
+        """The full message bytes, so a local copy can be restored as a mail file."""
+
+        def call() -> bytes:
+            self._pacer.wait(5)
+            try:
+                raw = self._gmail.users().messages().get(userId="me", id=message_id, format="raw").execute()
+            except Exception as exc:
+                raise self._translate(exc) from exc
+            encoded = str(raw.get("raw") or "")
+            if not encoded:
+                return b""
+            padded = encoded + "=" * (-len(encoded) % 4)
+            return base64.urlsafe_b64decode(padded.encode("ascii"))
+
+        return with_retry(call, sleep=self._sleep, attempts=8)
 
     def get_message(self, message_id: str) -> dict:
         def call():
@@ -274,6 +293,51 @@ class GoogleGmailService:
 
         return with_retry(call, sleep=self._sleep)
 
+    def user_labels(self) -> list[dict]:
+        """Labels the account owner created. Listing them does not delete the label."""
+
+        def call() -> list[dict]:
+            self._pacer.wait(5)
+            try:
+                listed = self._gmail.users().labels().list(userId="me").execute()
+            except Exception as exc:
+                raise self._translate(exc) from exc
+            wanted = []
+            for item in listed.get("labels") or []:
+                if str(item.get("type") or "") == "user" and item.get("id"):
+                    wanted.append(str(item["id"]))
+            found: dict[str, dict] = {}
+
+            for start in range(0, len(wanted), 10):
+                chunk = wanted[start : start + 10]
+                failures: list[Exception] = []
+
+                def chunk_callback(request_id, response, exception, failures=failures):
+                    if exception is not None:
+                        failures.append(exception)
+                        return
+                    if response:
+                        found[str(request_id)] = response
+
+                self._pacer.wait(len(chunk))
+                batch = self._gmail.new_batch_http_request(callback=chunk_callback)
+                for label_id in chunk:
+                    batch.add(self._gmail.users().labels().get(userId="me", id=label_id), request_id=label_id)
+                try:
+                    batch.execute()
+                except Exception as exc:
+                    raise self._translate(exc) from exc
+                raise_if_batch_failed(failures, len([item for item in chunk if item in found]), len(chunk))
+            rows = []
+            for label_id in wanted:
+                detail = found.get(label_id) or {}
+                detail["type"] = "user"
+                detail["id"] = label_id
+                rows.append(detail)
+            return rows
+
+        return with_retry(call, sleep=self._sleep, attempts=6)
+
     def label_counts(self) -> dict:
         """Mailbox size plus per-label message totals. No message bodies are downloaded."""
 
@@ -283,10 +347,24 @@ class GoogleGmailService:
                 listed = self._gmail.users().labels().list(userId="me").execute()
                 profile = self._gmail.users().getProfile(userId="me").execute()
                 label_ids = []
+                user_names: dict[str, str] = {}
                 for item in listed.get("labels") or []:
                     label_id = str(item.get("id") or "")
-                    if label_id in {"INBOX", "TRASH", "SPAM", "UNREAD", "STARRED", "IMPORTANT"} or label_id.startswith("CATEGORY_"):
+                    if label_id in {
+                        "INBOX",
+                        "SENT",
+                        "DRAFT",
+                        "TRASH",
+                        "SPAM",
+                        "UNREAD",
+                        "STARRED",
+                        "IMPORTANT",
+                        "SCHEDULED",
+                    } or label_id.startswith("CATEGORY_"):
                         label_ids.append(label_id)
+                    elif str(item.get("type") or "") == "user" and label_id:
+                        label_ids.append(label_id)
+                        user_names[label_id] = str(item.get("name") or label_id)
                 found: dict[str, dict] = {}
                 failures: list[Exception] = []
 
@@ -297,13 +375,20 @@ class GoogleGmailService:
                     if response:
                         found[str(request_id)] = response
 
-                if label_ids:
-                    self._pacer.wait(len(label_ids))
+                for start in range(0, len(label_ids), 10):
+                    chunk = label_ids[start : start + 10]
+                    failures.clear()
+                    self._pacer.wait(len(chunk))
                     batch = self._gmail.new_batch_http_request(callback=callback)
-                    for label_id in label_ids:
+                    for label_id in chunk:
                         batch.add(self._gmail.users().labels().get(userId="me", id=label_id), request_id=label_id)
                     batch.execute()
-                    raise_if_batch_failed(failures, len(found), len(label_ids))
+                    raise_if_batch_failed(failures, len([item for item in chunk if item in found]), len(chunk))
+                for label_id, name in user_names.items():
+                    detail = found.get(label_id)
+                    if isinstance(detail, dict):
+                        detail["type"] = detail.get("type") or "user"
+                        detail["name"] = detail.get("name") or name
                 return {"profile": profile, "labels": found}
             except Exception as exc:
                 raise self._translate(exc) from exc

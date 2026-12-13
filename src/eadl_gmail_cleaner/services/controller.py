@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -19,7 +20,13 @@ from eadl_gmail_cleaner.config.settings import (
     save_user_settings,
 )
 from eadl_gmail_cleaner.errors import ConfirmationRequired, IsolationError, MessageGone, NeedsReconnect
-from eadl_gmail_cleaner.gmail.attachments import attachment_search_query, estimate_cloud_bytes, matching_attachments
+from eadl_gmail_cleaner.gmail.attachments import (
+    attachment_search_query,
+    estimate_cloud_bytes,
+    gmail_larger_than,
+    matching_attachments,
+    search_floors,
+)
 from eadl_gmail_cleaner.gmail.classifier import overview_from_labels
 from eadl_gmail_cleaner.gmail.cleanup import execute_permanent_delete, execute_trash, preview_cleanup, preview_permanent_delete
 from eadl_gmail_cleaner.gmail.models import ScanReport
@@ -58,7 +65,85 @@ FOLDER_QUERIES = {
     "forums": "category:forums -in:trash -is:starred -is:important",
     "social": "category:social -in:trash -is:starred -is:important",
     "inbox": "in:inbox -is:starred -is:important",
+    "drafts": "in:drafts",
+    "sent": "in:sent",
+    "important": "is:important",
+    "spam": "in:spam",
+    "starred": "is:starred",
+    "scheduled": "in:scheduled",
+    "all": "-in:spam -in:trash -in:chats",
 }
+
+FOLDER_TITLES = {
+    "unread": "Unread",
+    "read": "Read",
+    "updates": "Updates",
+    "trash": "Trash",
+    "purchases": "Purchases",
+    "promotions": "Promotions",
+    "forums": "Forums",
+    "social": "Social",
+    "inbox": "Inbox",
+    "drafts": "Drafts",
+    "sent": "Sent",
+    "important": "Important",
+    "spam": "Spam",
+    "starred": "Starred",
+    "scheduled": "Scheduled",
+    "all": "All Mail",
+}
+
+FOLDER_CHOICES = tuple((title, key) for key, title in (
+    ("updates", "Updates"),
+    ("promotions", "Promotions"),
+    ("purchases", "Purchases"),
+    ("inbox", "Inbox"),
+    ("drafts", "Drafts"),
+    ("sent", "Sent"),
+    ("trash", "Trash"),
+    ("important", "Important"),
+    ("spam", "Spam"),
+    ("starred", "Starred"),
+    ("scheduled", "Scheduled"),
+    ("all", "All Mail"),
+    ("unread", "Unread"),
+    ("read", "Read"),
+    ("forums", "Forums"),
+    ("social", "Social"),
+))
+
+# Gmail system labels whose message totals can be read without downloading mail.
+MAILBOX_LABELS = {
+    "INBOX": "inbox",
+    "DRAFT": "drafts",
+    "SENT": "sent",
+    "TRASH": "trash",
+    "IMPORTANT": "important",
+    "SPAM": "spam",
+    "STARRED": "starred",
+    "SCHEDULED": "scheduled",
+}
+MAILBOX_KEYS = frozenset({*MAILBOX_LABELS.values(), "all"})
+
+# Each folder is erased on its own. All Mail runs last and removes anything still left.
+ERASE_ORDER = (
+    "drafts",
+    "scheduled",
+    "spam",
+    "sent",
+    "inbox",
+    "important",
+    "starred",
+    "trash",
+    "updates",
+    "promotions",
+    "purchases",
+    "forums",
+    "social",
+    "unread",
+    "read",
+    "all",
+)
 
 # These folders sit in the inbox. Removing one reduces the inbox size.
 INBOX_PARTS = ("updates", "promotions", "purchases", "social", "forums")
@@ -79,6 +164,104 @@ def _size_failure(exc: Exception) -> str:
     if "403" in text or "limit" in lowered or "rate" in lowered:
         return "Gmail limited this read. Scan again."
     return "Size was not returned. Scan again."
+
+
+def _folder_paused(exc: Exception, done: int) -> str:
+    """A folder cleanup that stopped early can be run again. Mail already removed stays removed."""
+    text = str(exc)
+    lowered = text.lower()
+    if "403" in text or "429" in text or "limit" in lowered or "rate" in lowered:
+        reason = "Gmail limited this folder"
+    else:
+        reason = "This folder stopped"
+    return (
+        f"{reason} after {done:,} message(s) were removed. "
+        "Choose the same folder and run it again to continue. Mail already removed stays removed."
+    )
+
+
+def user_folders_from_labels(labels: dict) -> list[dict]:
+    """Folders the account owner created. The label itself is kept; only its messages are erasable."""
+    rows = []
+    for label_id, detail in (labels or {}).items():
+        if not isinstance(detail, dict) or str(detail.get("type") or "") != "user":
+            continue
+        rows.append(
+            {
+                "id": str(label_id),
+                "name": str(detail.get("name") or label_id),
+                "count": int(detail.get("messagesTotal") or 0),
+                "bytes": None,
+                "estimated": False,
+            }
+        )
+    rows.sort(key=lambda item: item["name"].lower())
+    return rows
+
+
+def mailbox_rows_from_labels(profile: dict, labels: dict) -> dict:
+    """Message counts for the mailbox folders. Bytes stay empty until a size scan fills them."""
+    rows = {}
+    for label_id, key in MAILBOX_LABELS.items():
+        detail = (labels or {}).get(label_id) or {}
+        rows[key] = {
+            "count": int(detail.get("messagesTotal") or 0),
+            "bytes": None,
+            "estimated": False,
+        }
+    rows["all"] = {
+        "count": int((profile or {}).get("messagesTotal") or 0),
+        "bytes": None,
+        "estimated": False,
+    }
+    return rows
+
+
+def _emit_scan_progress(progress, *, done: int, total: int, text: str, finished: bool = False) -> None:
+    if progress is None:
+        return
+    if finished or (total > 0 and done >= total):
+        percent = 100
+        text = "Scan is 100% complete."
+    elif total > 0:
+        percent = min(99, int(done * 100 / total))
+    else:
+        percent = 0
+    progress({"percent": percent, "text": text, "done": done, "total": total})
+
+
+def _stamp_size_impact(stat: dict, previous: dict | None) -> None:
+    """Record how many bytes this row changed since the previous scan. A positive impact is a reduction."""
+    before = previous.get("bytes") if isinstance(previous, dict) else None
+    after = stat.get("bytes") if isinstance(stat, dict) else None
+    if before is None or after is None:
+        stat["impact_bytes"] = None
+        return
+    stat["impact_bytes"] = int(before) - int(after)
+
+
+def _emit_folder_progress(progress, *, done: int, total: int, name: str, finished: bool = False) -> None:
+    if progress is None:
+        return
+    if finished:
+        percent = 100
+        text = f"{name} is 100% complete. The folder is still there and its size is 0."
+    elif total > 0:
+        percent = min(99, int(done * 100 / total))
+        text = f"Erasing {name}… {percent}% ({done:,} of {total:,})"
+    else:
+        percent = 0
+        text = f"Erasing {name}… {done:,} messages"
+    progress({"percent": percent, "text": text, "done": done, "total": total})
+
+
+def _subject_from_raw(data: bytes) -> str:
+    head = data.split(b"\r\n\r\n", 1)[0].decode("utf-8", "replace")
+    for line in head.splitlines():
+        if line.lower().startswith("subject:"):
+            subject = line.split(":", 1)[1].strip()
+            return subject[:120] or "message"
+    return "message"
 
 
 class Controller:
@@ -113,6 +296,8 @@ class Controller:
         self._folder_plan: dict[tuple[str, str], dict] = {}
         self._large_message_cache: dict[str, list[dict]] = {}
         self._attachment_cache: dict[str, dict] = {}
+        self._large_floor: dict[str, int] = {}
+        self._attachment_floor: dict[str, int] = {}
         self._startup = evaluate_startup(package_dir, scan_root=scan_root if scan_root is not None else package_dir)
 
     def now(self) -> datetime:
@@ -366,80 +551,99 @@ class Controller:
         stat["estimated"] = False
         if count == 0:
             stat["bytes"] = 0
+            stat.pop("error", None)
             return
         sample_limit = count if count <= folder_sizes.FOLDER_EXACT_LIMIT else min(count, 1000)
-        try:
-            ids = collect_message_ids(
-                lambda q, token, page, service=api: service.list_messages(q, token, page),
-                query=query,
-                max_results=500,
-                limit=sample_limit,
-            )
-            sample = folder_sizes.spread_sample(ids, folder_sizes.FOLDER_EXACT_LIMIT)
-            measured, sample_count = self._measured_sizes(api, sample)
-        except Exception as exc:
-            stat["error"] = _size_failure(exc)
+        last_error: Exception | None = None
+        for _attempt in range(2):
+            try:
+                ids = collect_message_ids(
+                    lambda q, token, page, service=api: service.list_messages(q, token, page),
+                    query=query,
+                    max_results=500,
+                    limit=sample_limit,
+                )
+                sample = folder_sizes.spread_sample(ids, folder_sizes.FOLDER_EXACT_LIMIT)
+                measured, sample_count = self._measured_sizes(api, sample)
+            except Exception as exc:
+                last_error = exc
+                continue
+            if sample_count == 0:
+                last_error = Exception("Gmail did not return a size. Scan again.")
+                continue
+            total_bytes, estimated = folder_sizes.scale_measured_bytes(measured, sample_count, count)
+            stat["bytes"] = total_bytes
+            stat["estimated"] = estimated
+            stat.pop("error", None)
             return
-        if sample_count == 0:
-            stat["error"] = "Gmail did not return a size. Scan again."
-            return
-        total_bytes, estimated = folder_sizes.scale_measured_bytes(measured, sample_count, count)
-        stat["bytes"] = total_bytes
-        stat["estimated"] = estimated
+        stat["bytes"] = None
+        stat["error"] = _size_failure(last_error) if last_error else "Size was not returned. Scan again."
 
-    def _fill_visible_sizes(self, api, overview: dict) -> None:
-        """Total sizeEstimate for rows small enough to read without a full mailbox download."""
-        if not hasattr(api, "list_messages") or not hasattr(api, "get_messages"):
-            return
-        queries = {
-            "categories": {
-                "trash": "in:trash",
-                "spam": "in:spam",
-                "purchases": "category:purchases",
-                "forums": "category:forums",
-                "social": "category:social",
-                "updates": "category:updates",
-                "promotions": "category:promotions",
-                "primary": "category:primary",
-            },
-            "filters": {
-                "unread": "is:unread",
-                "read": "-is:unread",
-            },
+    def _size_targets(self, overview: dict) -> list[tuple[dict, str | None, str]]:
+        """Each row whose size is measured during a scan, in display order."""
+        targets: list[tuple[dict, str | None, str]] = []
+        category_queries = {
+            "trash": "in:trash",
+            "spam": "in:spam",
+            "purchases": "category:purchases",
+            "forums": "category:forums",
+            "social": "category:social",
+            "updates": "category:updates",
+            "promotions": "category:promotions",
+            "primary": "category:primary",
         }
-        for section, by_name in queries.items():
-            for name, stat in (overview.get(section) or {}).items():
-                count = int(stat.get("count") or 0)
-                stat["estimated"] = False
-                if count == 0:
-                    stat["bytes"] = 0
-                    continue
-                query = by_name.get(name)
-                if not query:
-                    stat["error"] = "Size was not returned. Scan again."
-                    continue
-                sample_limit = count if count <= folder_sizes.FOLDER_EXACT_LIMIT else min(count, 1000)
-                try:
-                    ids = collect_message_ids(
-                        lambda q, token, page, service=api: service.list_messages(q, token, page),
-                        query=query,
-                        max_results=500,
-                        limit=sample_limit,
-                    )
-                    sample = folder_sizes.spread_sample(ids, folder_sizes.FOLDER_EXACT_LIMIT)
-                    measured, sample_count = self._measured_sizes(api, sample)
-                except Exception as exc:
-                    stat["error"] = _size_failure(exc)
-                    continue
-                if count > 0 and sample_count == 0:
-                    stat["error"] = "Gmail did not return a size. Scan again."
-                    continue
-                total_bytes, estimated = folder_sizes.scale_measured_bytes(measured, sample_count, count)
-                stat["bytes"] = total_bytes
-                stat["estimated"] = estimated
+        filter_queries = {"unread": "is:unread", "read": "-is:unread"}
+        for name, stat in (overview.get("categories") or {}).items():
+            if isinstance(stat, dict):
+                targets.append((stat, category_queries.get(name), FOLDER_TITLES.get(name, name)))
+        for name, stat in (overview.get("filters") or {}).items():
+            if isinstance(stat, dict) and name in filter_queries:
+                targets.append((stat, filter_queries[name], FOLDER_TITLES.get(name, name)))
         inbox = overview.get("inbox")
         if isinstance(inbox, dict):
-            self._measure_stat(api, inbox, "in:inbox")
+            targets.append((inbox, "in:inbox", "Inbox"))
+        mailboxes = overview.get("mailboxes") if isinstance(overview.get("mailboxes"), dict) else {}
+        for key in ("drafts", "sent", "important", "starred", "scheduled", "all"):
+            stat = mailboxes.get(key)
+            if isinstance(stat, dict):
+                targets.append((stat, FOLDER_QUERIES.get(key), FOLDER_TITLES.get(key, key)))
+        for item in overview.get("user_folders") or []:
+            if not isinstance(item, dict):
+                continue
+            name = str(item.get("name") or "Folder").replace('"', "").strip()
+            targets.append((item, f'label:"{name}"' if name else None, name or "Folder"))
+        return targets
+
+    def _fill_visible_sizes(self, api, overview: dict, progress=None, step: dict | None = None) -> None:
+        """Total sizeEstimate for each scanned folder. Empty folders are 0 bytes."""
+        if not hasattr(api, "list_messages") or not hasattr(api, "get_messages"):
+            return
+        for stat, query, title in self._size_targets(overview):
+            if not query:
+                if int(stat.get("count") or 0) > 0:
+                    stat["error"] = "Size was not returned. Scan again."
+                else:
+                    stat["bytes"] = 0
+                    stat["estimated"] = False
+            else:
+                self._measure_stat(api, stat, query)
+            if step is not None:
+                step["done"] = int(step.get("done") or 0) + 1
+                _emit_scan_progress(
+                    progress,
+                    done=int(step["done"]),
+                    total=int(step.get("total") or 0),
+                    text=f"Measuring {title}…",
+                )
+        mailboxes = overview.get("mailboxes") if isinstance(overview.get("mailboxes"), dict) else {}
+        categories = overview.get("categories") if isinstance(overview.get("categories"), dict) else {}
+        inbox = overview.get("inbox") if isinstance(overview.get("inbox"), dict) else None
+        for key, source in (("trash", categories.get("trash")), ("spam", categories.get("spam")), ("inbox", inbox)):
+            dest = mailboxes.get(key)
+            if isinstance(dest, dict) and isinstance(source, dict) and source.get("bytes") is not None:
+                dest["bytes"] = source.get("bytes")
+                dest["estimated"] = bool(source.get("estimated"))
+                dest.pop("error", None)
         suggested = ("spam", "promotions", "social", "forums")
         overview["potential_savings_bytes"] = sum(
             int((overview.get("categories") or {}).get(name, {}).get("bytes") or 0) for name in suggested
@@ -447,24 +651,156 @@ class Controller:
         overview["potential_savings_estimated"] = any(
             (overview.get("categories") or {}).get(name, {}).get("estimated") for name in suggested
         )
+        sections = ("categories", "filters", "mailboxes")
         inbox_error = isinstance(overview.get("inbox"), dict) and overview["inbox"].get("error")
-        if inbox_error or any(stat.get("error") for section in queries for stat in (overview.get(section) or {}).values()):
+        folder_error = inbox_error or any(
+            isinstance(stat, dict) and stat.get("error")
+            for section in sections
+            for stat in (overview.get(section) or {}).values()
+        )
+        user_error = any(isinstance(item, dict) and item.get("error") for item in (overview.get("user_folders") or []))
+        if folder_error or user_error:
             overview["note"] = (
                 f"{overview.get('note') or ''} Some sizes were not returned because Gmail limited the read. Scan again for those rows."
             ).strip()
 
-    def category_overview(self, email: str | None = None) -> dict:
-        """Show Gmail's own category counts without downloading every message."""
+    def refresh_user_folders(self, email: str | None = None) -> list[dict]:
+        """Add folders the owner created to the latest scan. The labels themselves are not removed."""
+        account = self._require_account(email)
+        api = self._api(account.email)
+        if not hasattr(api, "user_labels"):
+            return []
+        rows = user_folders_from_labels({str(item.get("id")): item for item in api.user_labels()})
+        path = self._overview_path(account.email)
+        overview: dict = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                loaded = {}
+            if isinstance(loaded, dict):
+                overview = loaded
+        previous = {
+            str(item.get("id")): item
+            for item in (overview.get("user_folders") or [])
+            if isinstance(item, dict)
+        }
+        for row in rows:
+            old = previous.get(row["id"])
+            if isinstance(old, dict) and int(old.get("count") or 0) == row["count"] and old.get("bytes") is not None:
+                row["bytes"] = old.get("bytes")
+                row["estimated"] = bool(old.get("estimated"))
+        overview["user_folders"] = rows
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(overview, indent=2), encoding="utf-8")
+        return rows
+
+    def remember_mailbox_counts(self, email: str | None = None) -> dict:
+        """Store folder message counts so an erase can show percent complete. This does not download mail."""
+        account = self._require_account(email)
+        api = self._api(account.email)
+        raw = api.label_counts()
+        path = self._overview_path(account.email)
+        overview: dict = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                loaded = {}
+            if isinstance(loaded, dict):
+                overview = loaded
+        self._merge_mailbox_counts(overview, raw.get("profile") or {}, raw.get("labels") or {})
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(overview, indent=2), encoding="utf-8")
+        return overview
+
+    def _merge_mailbox_counts(self, overview: dict, profile: dict, labels: dict) -> None:
+        fresh = mailbox_rows_from_labels(profile, labels)
+        previous = overview.get("mailboxes") if isinstance(overview.get("mailboxes"), dict) else {}
+        inbox = overview.get("inbox") if isinstance(overview.get("inbox"), dict) else {}
+        categories = overview.get("categories") if isinstance(overview.get("categories"), dict) else {}
+        for key, row in fresh.items():
+            old = previous.get(key) if isinstance(previous.get(key), dict) else None
+            if key == "inbox" and inbox.get("bytes") is not None and int(inbox.get("count") or 0) == row["count"]:
+                old = inbox
+            category = categories.get(key) if isinstance(categories.get(key), dict) else None
+            if old is None and category is not None and category.get("bytes") is not None and int(category.get("count") or 0) == row["count"]:
+                old = category
+            if isinstance(old, dict) and old.get("bytes") is not None and int(old.get("count") or 0) == row["count"]:
+                row["bytes"] = old.get("bytes")
+                row["estimated"] = bool(old.get("estimated"))
+        overview["mailboxes"] = fresh
+
+    def category_overview(self, email: str | None = None, progress=None) -> dict:
+        """Show Gmail's own category counts and the size change since the previous scan."""
         account = self._require_account(email)
         api = self._api(account.email)
         if not hasattr(api, "label_counts"):
             raise NeedsReconnect("Gmail label counts are unavailable for this account. Reconnect and allow Gmail access.")
+        previous = self.last_overview(account.email) or {}
+        _emit_scan_progress(progress, done=0, total=1, text="Reading Gmail labels…")
         raw = api.label_counts()
         overview = overview_from_labels(raw.get("profile") or {}, raw.get("labels") or {})
-        self._fill_visible_sizes(api, overview)
+        overview["user_folders"] = user_folders_from_labels(raw.get("labels") or {})
+        self._merge_mailbox_counts(overview, raw.get("profile") or {}, raw.get("labels") or {})
+        targets = self._size_targets(overview)
+        step = {"done": 1, "total": 1 + len(targets) + 2}
+        _emit_scan_progress(progress, done=1, total=step["total"], text="Reading Gmail labels…")
+        self._fill_visible_sizes(api, overview, progress, step)
+        self._record_large_finds(account.email, overview, progress, step)
+        self._apply_size_impact(api, previous, overview)
+        _emit_scan_progress(progress, done=step["total"], total=step["total"], text="Scan is 100% complete.", finished=True)
         self._overview_path(account.email).write_text(json.dumps(overview, indent=2), encoding="utf-8")
         self.activity.write("category_overview", overview["note"], account=account.email)
         return overview
+
+    def _apply_size_impact(self, api, previous: dict, overview: dict) -> None:
+        """Attach the byte change for every scanned row and for Google storage when it can be read."""
+        previous_categories = previous.get("categories") if isinstance(previous.get("categories"), dict) else {}
+        previous_filters = previous.get("filters") if isinstance(previous.get("filters"), dict) else {}
+        previous_mailboxes = previous.get("mailboxes") if isinstance(previous.get("mailboxes"), dict) else {}
+        previous_users = {
+            str(item.get("id")): item
+            for item in (previous.get("user_folders") or [])
+            if isinstance(item, dict)
+        }
+        for name, stat in (overview.get("categories") or {}).items():
+            if isinstance(stat, dict):
+                _stamp_size_impact(stat, previous_categories.get(name) if isinstance(previous_categories.get(name), dict) else None)
+        for name, stat in (overview.get("filters") or {}).items():
+            if isinstance(stat, dict):
+                _stamp_size_impact(stat, previous_filters.get(name) if isinstance(previous_filters.get(name), dict) else None)
+        inbox = overview.get("inbox")
+        if isinstance(inbox, dict):
+            _stamp_size_impact(inbox, previous.get("inbox") if isinstance(previous.get("inbox"), dict) else previous_mailboxes.get("inbox"))
+        for name, stat in (overview.get("mailboxes") or {}).items():
+            if not isinstance(stat, dict):
+                continue
+            before = previous_mailboxes.get(name) if isinstance(previous_mailboxes.get(name), dict) else None
+            if name == "inbox" and (before is None or before.get("bytes") is None):
+                before = previous.get("inbox") if isinstance(previous.get("inbox"), dict) else before
+            if name in {"trash", "spam"} and (before is None or before.get("bytes") is None):
+                category = previous_categories.get(name)
+                before = category if isinstance(category, dict) else before
+            _stamp_size_impact(stat, before)
+        for item in overview.get("user_folders") or []:
+            if isinstance(item, dict):
+                _stamp_size_impact(item, previous_users.get(str(item.get("id") or "")))
+        before_used = previous.get("storage_used_bytes")
+        try:
+            if hasattr(api, "about_storage"):
+                snapshot = snapshot_from_drive_about(api.about_storage())
+                if snapshot.total_used_bytes is not None:
+                    overview["storage_used_bytes"] = int(snapshot.total_used_bytes)
+                if snapshot.total_limit_bytes is not None:
+                    overview["storage_limit_bytes"] = int(snapshot.total_limit_bytes)
+        except Exception:
+            pass
+        after_used = overview.get("storage_used_bytes")
+        if before_used is not None and after_used is not None:
+            overview["size_impact_bytes"] = int(before_used) - int(after_used)
+        elif isinstance(inbox, dict) and inbox.get("impact_bytes") is not None:
+            overview["size_impact_bytes"] = int(inbox.get("impact_bytes") or 0)
 
     def account_roster(self, *, measure: bool = False) -> dict:
         """Up to ten Gmail accounts already connected on this computer."""
@@ -603,15 +939,36 @@ class Controller:
         }
 
     def _folder_key(self, state: str) -> str:
-        key = str(state or "").strip().lower()
+        raw = str(state or "").strip()
+        key = raw.lower()
         if key == "promotion":
             key = "promotions"
-        if key not in FOLDER_QUERIES:
-            raise ValueError("Choose a mail folder.")
-        return key
+        if key in FOLDER_QUERIES:
+            return key
+        if key.startswith("user:"):
+            label_id = raw.split(":", 1)[1].strip()
+            if label_id:
+                return f"user:{label_id}"
+        raise ValueError("Choose a mail folder.")
 
-    def _read_state_query(self, state: str) -> str:
-        return FOLDER_QUERIES[self._folder_key(state)]
+    def _read_state_query(self, state: str, email: str | None = None) -> str:
+        key = self._folder_key(state)
+        if key in FOLDER_QUERIES:
+            return FOLDER_QUERIES[key]
+        label_id = key.split(":", 1)[1]
+        account = self._require_account(email)
+        overview = self.last_overview(account.email) or {}
+        for item in overview.get("user_folders") or []:
+            if str(item.get("id") or "") == label_id:
+                name = str(item.get("name") or "").replace('"', "").strip()
+                if name:
+                    return f'label:"{name}"'
+        raise ValueError("That folder is not in the latest scan. Scan the account again.")
+
+    def _folder_title(self, email: str, state: str) -> str:
+        if state.startswith("user:"):
+            return str(self._saved_folder_stat(email, state).get("name") or "Folder")
+        return FOLDER_TITLES.get(state, state.replace("_", " ").capitalize())
 
     def _remember_folder_sizes(self, email: str, folders: list[dict]) -> None:
         """Keep the latest folder sizes, including inbox, for the dashboard."""
@@ -661,13 +1018,21 @@ class Controller:
             return {}
         if state == "inbox":
             overview["inbox"] = {"count": 0, "bytes": 0, "estimated": False}
+        elif state.startswith("user:"):
+            label_id = state.split(":", 1)[1]
+            for item in overview.get("user_folders") or []:
+                if isinstance(item, dict) and str(item.get("id") or "") == label_id:
+                    item["count"] = 0
+                    item["bytes"] = 0
+                    item["estimated"] = False
+                    break
         else:
-            section = "filters" if state in {"unread", "read"} else "categories"
-            group = overview.get(section)
-            if isinstance(group, dict) and isinstance(group.get(state), dict):
-                group[state]["count"] = 0
-                group[state]["bytes"] = 0
-                group[state]["estimated"] = False
+            for section in ("filters", "categories"):
+                group = overview.get(section)
+                if isinstance(group, dict) and isinstance(group.get(state), dict):
+                    group[state]["count"] = 0
+                    group[state]["bytes"] = 0
+                    group[state]["estimated"] = False
             if state in INBOX_PARTS:
                 inbox = overview.get("inbox")
                 if not isinstance(inbox, dict):
@@ -676,15 +1041,31 @@ class Controller:
                 if inbox.get("bytes") is not None:
                     inbox["bytes"] = max(0, int(inbox.get("bytes") or 0) - int(removed_bytes))
                 inbox["count"] = max(0, int(inbox.get("count") or 0) - int(removed_count))
+        if state in MAILBOX_KEYS:
+            self._zero_folder_row(overview, "mailboxes", state)
         path.write_text(json.dumps(overview, indent=2), encoding="utf-8")
         inbox = overview.get("inbox")
         return inbox if isinstance(inbox, dict) else {}
 
+    @staticmethod
+    def _zero_folder_row(overview: dict, section: str, state: str) -> None:
+        group = overview.get(section)
+        if not isinstance(group, dict):
+            group = {}
+            overview[section] = group
+        row = group.get(state)
+        if not isinstance(row, dict):
+            group[state] = {"count": 0, "bytes": 0, "estimated": False}
+            return
+        row["count"] = 0
+        row["bytes"] = 0
+        row["estimated"] = False
+
     def fetch_read_state(self, email: str | None = None, *, state: str, limit: int = 100, continue_scan: bool = False) -> dict:
         """One page of a mail folder that can be permanently deleted."""
         state = self._folder_key(state)
-        query = FOLDER_QUERIES[state]
         account = self._require_account(email)
+        query = self._read_state_query(state, account.email)
         api = self._api(account.email)
         bounded = max(1, min(int(limit), 100))
         pages = self._state_page.setdefault(account.email, {})
@@ -743,10 +1124,16 @@ class Controller:
                 known.add(message_id)
                 seen.append(message_id)
         sample_ids = folder_sizes.spread_sample(seen, folder_sizes.FOLDER_EXACT_LIMIT)
-        measured, returned = self._measured_sizes(api, sample_ids)
+        try:
+            measured, returned = self._measured_sizes(api, sample_ids)
+        except Exception:
+            measured, returned = 0, 0
         if seen and returned == 0:
-            raise NeedsReconnect("Gmail did not return sizes for this folder. Wait a minute and scan again.")
-        total_bytes, estimated = folder_sizes.scale_measured_bytes(measured, returned, len(seen))
+            saved = self._saved_folder_stat(account.email, state)
+            total_bytes = int(saved.get("bytes") or 0)
+            estimated = True
+        else:
+            total_bytes, estimated = folder_sizes.scale_measured_bytes(measured, returned, len(seen))
         samples = [{"content": "Message", "size_bytes": total_bytes}] if total_bytes else []
         plan = {"ids": seen, "bytes": total_bytes, "samples": samples, "estimated": estimated}
         self._folder_plan[(account.email, state)] = plan
@@ -770,13 +1157,7 @@ class Controller:
             raise NeedsReconnect(PERMANENT_DELETE_REQUIRED)
         plan = self._folder_plan.get((account.email, state))
         if not plan:
-            preview = self.preview_read_state_folder(account.email, state=state)
-            plan = {
-                "ids": self._folder_plan[(account.email, state)]["ids"],
-                "bytes": preview["bytes"],
-                "samples": preview["samples"],
-                "estimated": bool(preview.get("estimated")),
-            }
+            return self.clear_folder(account.email, state=state, confirmed=True)
         ids = list(plan["ids"])
         api = self._api(account.email)
         deleted: list[str] = []
@@ -792,8 +1173,11 @@ class Controller:
                 except MessageGone:
                     pass
                 deleted.append(message_id)
-        remaining = collect_message_ids(api.list_messages, query=self._read_state_query(state), max_results=500, limit=1)
-        complete = not remaining
+        try:
+            remaining = collect_message_ids(api.list_messages, query=self._read_state_query(state), max_results=500, limit=1)
+            complete = not remaining
+        except Exception:
+            complete = False
         total_messages = self._mailbox_message_count(api)
         total_size = None
         total_limit = None
@@ -875,9 +1259,7 @@ class Controller:
         account = self._require_account(email)
         plan = self._folder_plan.get((account.email, state))
         if not plan:
-            preview = self.preview_read_state_folder(account.email, state=state)
-            plan = self._folder_plan[(account.email, state)]
-            plan = {**plan, "bytes": preview["bytes"], "estimated": preview.get("estimated")}
+            return self.move_folder_to_trash(account.email, state=state, confirmed=True)
         ids = list(plan["ids"])
         api = self._api(account.email)
         moved: list[str] = []
@@ -895,8 +1277,11 @@ class Controller:
                 moved.append(message_id)
         else:
             raise NeedsReconnect("Gmail cannot move this folder to Trash from here. Reconnect and allow Gmail access.")
-        remaining = collect_message_ids(api.list_messages, query=self._read_state_query(state), max_results=500, limit=1)
-        complete = not remaining
+        try:
+            remaining = collect_message_ids(api.list_messages, query=self._read_state_query(state), max_results=500, limit=1)
+            complete = not remaining
+        except Exception:
+            complete = False
         inbox_after: dict = {}
         if complete:
             inbox_after = self._clear_deleted_folder(
@@ -927,6 +1312,397 @@ class Controller:
             "inbox_bytes": inbox_bytes,
             "inbox_count": inbox_after.get("count"),
             "inbox_estimated": bool(inbox_after.get("estimated")),
+        }
+
+    def _saved_folder_stat(self, email: str, state: str) -> dict:
+        overview = self.last_overview(email) or {}
+        if state in {"unread", "read"}:
+            found = (overview.get("filters") or {}).get(state)
+        elif state == "inbox":
+            found = overview.get("inbox")
+        elif state.startswith("user:"):
+            label_id = state.split(":", 1)[1]
+            found = next(
+                (item for item in (overview.get("user_folders") or []) if str(item.get("id") or "") == label_id),
+                None,
+            )
+        else:
+            found = (overview.get("categories") or {}).get(state)
+            if not isinstance(found, dict):
+                found = (overview.get("mailboxes") or {}).get(state)
+        return found if isinstance(found, dict) else {}
+
+    def _drain_folder(self, api, query: str, action, *, progress, name: str, total: int) -> tuple[int, str]:
+        """Apply an action to one page at a time so a rate limit does not throw away the folder."""
+        seen: set[str] = set()
+        done = 0
+        while True:
+            try:
+                page = api.list_messages(query, None, 500)
+            except Exception as exc:
+                _emit_folder_progress(progress, done=done, total=total, name=name)
+                return done, _folder_paused(exc, done)
+            ids = [str(item.get("id")) for item in (page.get("messages") or []) if item.get("id")]
+            fresh = [item for item in ids if item not in seen]
+            if not fresh:
+                return done, ""
+            try:
+                action(fresh)
+            except MessageGone:
+                pass
+            except Exception as exc:
+                _emit_folder_progress(progress, done=done, total=total, name=name)
+                return done, _folder_paused(exc, done)
+            done += len(fresh)
+            seen.update(fresh)
+            _emit_folder_progress(progress, done=done, total=total, name=name)
+
+    def _delete_page(self, api, ids: list[str]) -> None:
+        if hasattr(api, "batch_delete"):
+            api.batch_delete(ids)
+            return
+        for message_id in ids:
+            try:
+                api.delete_message(message_id)
+            except MessageGone:
+                pass
+
+    def _trash_page(self, api, ids: list[str]) -> None:
+        if hasattr(api, "batch_modify"):
+            api.batch_modify(ids, add_labels=["TRASH"], remove_labels=["INBOX"])
+            return
+        if hasattr(api, "trash_message"):
+            for message_id in ids:
+                try:
+                    api.trash_message(message_id)
+                except MessageGone:
+                    pass
+            return
+        raise NeedsReconnect("Gmail cannot move this folder to Trash from here. Reconnect and allow Gmail access.")
+
+    def clear_folder(self, email: str | None = None, *, state: str, confirmed: bool, progress=None) -> dict:
+        """Permanently delete one whole folder, one page at a time. A refused read does not undo pages already removed."""
+        if not confirmed:
+            raise ConfirmationRequired("The folder stays until you choose Yes to permanently delete it.")
+        state = self._folder_key(state)
+        account = self._require_account(email)
+        payload = self._token(account.email)
+        if not has_permanent_delete(payload.get("scopes")):
+            raise NeedsReconnect(PERMANENT_DELETE_REQUIRED)
+        api = self._api(account.email)
+        saved = self._saved_folder_stat(account.email, state)
+        title = self._folder_title(account.email, state)
+        expected = int(saved.get("count") or 0)
+        done, stopped = self._drain_folder(
+            api,
+            self._read_state_query(state, account.email),
+            lambda ids: self._delete_page(api, ids),
+            progress=progress,
+            name=title,
+            total=expected,
+        )
+        complete = stopped == ""
+        if complete:
+            try:
+                remaining = collect_message_ids(
+                    api.list_messages,
+                    query=self._read_state_query(state, account.email),
+                    max_results=500,
+                    limit=1,
+                )
+                complete = not remaining
+                if not complete:
+                    stopped = (
+                        f"Removed {done:,} message(s). Some are still in {title}. "
+                        "Choose the same folder and permanently delete again to continue."
+                    )
+            except Exception as exc:
+                complete = False
+                stopped = _folder_paused(exc, done)
+        saved_count = int(saved.get("count") or 0)
+        saved_bytes = int(saved.get("bytes") or 0)
+        if complete and done > 0 and saved_count > 0 and saved_bytes > 0:
+            bytes_removed = int(saved_bytes * min(done, saved_count) / saved_count)
+        elif complete and done > 0:
+            bytes_removed = saved_bytes
+        else:
+            bytes_removed = 0
+        result = self._finish_folder_action(
+            account,
+            api,
+            state,
+            count=done,
+            complete=complete,
+            stopped=stopped,
+            removed_bytes=bytes_removed,
+            removed_count=done,
+            estimated=bool(saved.get("estimated")),
+            permanent=True,
+        )
+        if complete:
+            _emit_folder_progress(progress, done=max(done, expected), total=expected or done, name=title, finished=True)
+        return result
+
+    def clear_requested_folders(self, email: str | None = None, *, confirmed: bool, progress=None) -> dict:
+        """Erase Inbox, Drafts, Sent, Trash, Important, Spam, Starred, Scheduled, All Mail, scanned folders, and folders the user created.
+
+        The Gmail label stays. Only the messages are removed. A rate limit pauses that folder and then continues.
+        """
+        if not confirmed:
+            raise ConfirmationRequired("The folders stay until you choose Yes to erase their messages.")
+        account = self._require_account(email)
+        try:
+            self.remember_mailbox_counts(account.email)
+        except Exception:
+            pass
+        user_rows: list[dict] = []
+        try:
+            user_rows = self.refresh_user_folders(account.email)
+        except Exception:
+            overview = self.last_overview(account.email) or {}
+            user_rows = [item for item in (overview.get("user_folders") or []) if isinstance(item, dict)]
+        states = list(ERASE_ORDER)
+        for item in user_rows:
+            label_id = str(item.get("id") or "").strip()
+            if label_id:
+                states.append(f"user:{label_id}")
+        results = []
+        for state in states:
+            attempts = 0
+            while True:
+                result = self.clear_folder(account.email, state=state, confirmed=True, progress=progress)
+                if result.get("complete"):
+                    results.append({"state": state, **result})
+                    break
+                attempts += 1
+                stopped = str(result.get("stopped") or "")
+                retry = "limited" in stopped.lower() or "continue" in stopped.lower()
+                if attempts >= 30 or not retry:
+                    results.append({"state": state, **result})
+                    return {"complete": False, "stopped": stopped, "results": results}
+                time.sleep(min(30, 2 * attempts))
+        title = "Mailbox"
+        _emit_folder_progress(progress, done=1, total=1, name=title, finished=True)
+        return {"complete": True, "stopped": "", "results": results}
+
+    def move_folder_to_trash(self, email: str | None = None, *, state: str, confirmed: bool, progress=None) -> dict:
+        """Move one whole folder to Trash, one page at a time. Starred and important mail stay."""
+        if not confirmed:
+            raise ConfirmationRequired("The folder stays until you choose Yes to move it to Trash.")
+        state = self._folder_key(state)
+        if state == "trash":
+            raise ValueError("Trash is already the Trash folder. Choose Inbox, Updates, Promotions, or Purchases.")
+        account = self._require_account(email)
+        api = self._api(account.email)
+        saved = self._saved_folder_stat(account.email, state)
+        title = self._folder_title(account.email, state)
+        expected = int(saved.get("count") or 0)
+        done, stopped = self._drain_folder(
+            api,
+            self._read_state_query(state, account.email),
+            lambda ids: self._trash_page(api, ids),
+            progress=progress,
+            name=title,
+            total=expected,
+        )
+        complete = stopped == ""
+        if complete:
+            try:
+                remaining = collect_message_ids(
+                    api.list_messages, query=self._read_state_query(state), max_results=500, limit=1
+                )
+                complete = not remaining
+            except Exception as exc:
+                complete = False
+                stopped = _folder_paused(exc, done)
+        if complete:
+            _emit_folder_progress(progress, done=max(done, expected), total=expected or done, name=title, finished=True)
+        return self._finish_folder_action(
+            account,
+            api,
+            state,
+            count=done,
+            complete=complete,
+            stopped=stopped,
+            removed_bytes=int(saved.get("bytes") or 0) if complete else 0,
+            removed_count=int(saved.get("count") or done) if complete else done,
+            estimated=bool(saved.get("estimated")),
+            permanent=False,
+        )
+
+    def move_folder_to_local(self, email: str | None = None, *, state: str, confirmed: bool, progress=None) -> dict:
+        """Save each message in one folder on this computer, then remove it from Gmail."""
+        if not confirmed:
+            raise ConfirmationRequired("The folder stays in Gmail until you choose Yes to move it to this computer.")
+        state = self._folder_key(state)
+        account = self._require_account(email)
+        payload = self._token(account.email)
+        if not has_permanent_delete(payload.get("scopes")):
+            raise NeedsReconnect(PERMANENT_DELETE_REQUIRED)
+        api = self._api(account.email)
+        if not hasattr(api, "get_raw_message"):
+            raise NeedsReconnect("This Gmail connection cannot save a full message on this computer.")
+        archive = LocalArchive(self._account_dir(account.email))
+        already = archive.verified_message_ids(account.email)
+        saved = self._saved_folder_stat(account.email, state)
+        title = self._folder_title(account.email, state)
+        expected = int(saved.get("count") or 0)
+        query = self._read_state_query(state, account.email)
+        seen: set[str] = set()
+        done = 0
+        stopped = ""
+        while True:
+            try:
+                page = api.list_messages(query, None, 10)
+            except Exception as exc:
+                stopped = _folder_paused(exc, done)
+                break
+            ids = [str(item.get("id")) for item in (page.get("messages") or []) if item.get("id")]
+            fresh = [item for item in ids if item not in seen]
+            if not fresh:
+                break
+            for message_id in fresh:
+                try:
+                    if message_id not in already:
+                        data = api.get_raw_message(message_id)
+                        if not data:
+                            stopped = _folder_paused(Exception("Gmail did not return this message"), done)
+                            break
+                        archive.store(
+                            account_email=account.email,
+                            message_id=message_id,
+                            thread_id="",
+                            subject=_subject_from_raw(data),
+                            sender="",
+                            date=None,
+                            filename=f"{_subject_from_raw(data)}.eml",
+                            mime_type="message/rfc822",
+                            data=data,
+                            confirmed=True,
+                        )
+                        already.add(message_id)
+                    self._delete_page(api, [message_id])
+                except Exception as exc:
+                    stopped = _folder_paused(exc, done)
+                    break
+                done += 1
+                seen.add(message_id)
+                _emit_folder_progress(progress, done=done, total=expected, name=title)
+            if stopped:
+                break
+        complete = stopped == ""
+        if complete:
+            try:
+                remaining = collect_message_ids(api.list_messages, query=query, max_results=500, limit=1)
+                complete = not remaining
+            except Exception as exc:
+                complete = False
+                stopped = _folder_paused(exc, done)
+        if complete:
+            _emit_folder_progress(progress, done=max(done, expected), total=expected or done, name=title, finished=True)
+        return self._finish_folder_action(
+            account,
+            api,
+            state,
+            count=done,
+            complete=complete,
+            stopped=stopped,
+            removed_bytes=int(saved.get("bytes") or 0) if complete else 0,
+            removed_count=int(saved.get("count") or done) if complete else done,
+            estimated=bool(saved.get("estimated")),
+            permanent=True,
+            local=True,
+        )
+
+    def _finish_folder_action(
+        self,
+        account,
+        api,
+        state: str,
+        *,
+        count: int,
+        complete: bool,
+        stopped: str,
+        removed_bytes: int,
+        removed_count: int,
+        estimated: bool,
+        permanent: bool,
+        local: bool = False,
+    ) -> dict:
+        total_messages = None
+        total_size = None
+        total_limit = None
+        try:
+            total_messages = self._mailbox_message_count(api)
+        except Exception:
+            total_messages = None
+        try:
+            if hasattr(api, "about_storage"):
+                snapshot = snapshot_from_drive_about(api.about_storage())
+                total_size = snapshot.total_used_bytes
+                total_limit = snapshot.total_limit_bytes
+        except Exception:
+            total_size = None
+            total_limit = None
+        inbox_after: dict = {}
+        if complete:
+            inbox_after = self._clear_deleted_folder(
+                account.email,
+                state,
+                removed_bytes=removed_bytes,
+                removed_count=removed_count,
+            )
+        self._folder_plan.pop((account.email, state), None)
+        self._state_page.setdefault(account.email, {})[state] = None
+        if permanent and complete and (count > 0 or removed_bytes > 0):
+            label = "saved on this computer and removed from Gmail" if local else "cleaned completely"
+            self.record_removal(
+                account.email,
+                kind=state,
+                items=[{"content": f"{state.capitalize()} folder {label}", "size_bytes": removed_bytes}],
+                complete=True,
+                folder_bytes=removed_bytes,
+                folder_count=removed_count,
+                total_size_bytes=total_size,
+                total_limit_bytes=total_limit,
+                total_messages=total_messages,
+                estimated=estimated,
+            )
+        if total_messages is not None or total_size is not None:
+            cache = self._load_roster_cache()
+            row = cache.get(account.email) if isinstance(cache.get(account.email), dict) else {}
+            if total_messages is not None:
+                row["messages"] = total_messages
+            if total_size is not None:
+                row["size_bytes"] = total_size
+            if total_limit is not None:
+                row["limit_bytes"] = total_limit
+            cache[account.email] = row
+            self._save_roster_cache(cache)
+        where = "on this computer" if local else ("from Gmail" if permanent else "to Trash")
+        self.activity.write(
+            "folder_cleared" if permanent else "folder_moved",
+            (
+                f"{'Permanently removed' if permanent else 'Moved'} {count} message(s) from the {state} folder {where}. "
+                f"{'The folder is empty.' if complete else stopped}"
+            ),
+            account=account.email,
+        )
+        return {
+            "count": count,
+            "deleted": [],
+            "moved": [],
+            "bytes": removed_bytes,
+            "estimated": estimated,
+            "complete": complete,
+            "stopped": stopped,
+            "total_messages": total_messages,
+            "total_size_bytes": total_size,
+            "total_limit_bytes": total_limit,
+            "inbox_bytes": inbox_after.get("bytes"),
+            "inbox_count": inbox_after.get("count"),
+            "inbox_estimated": bool(inbox_after.get("estimated")),
+            "local": local,
         }
 
     def record_removal(
@@ -1155,39 +1931,112 @@ class Controller:
         self._remember_messages(account.email, rows)
         return rows
 
+    def large_message_floor(self, email: str | None = None) -> int:
+        account = self.active_account() if email is None else {"email": email}
+        key = ""
+        if isinstance(account, dict):
+            key = str(account.get("email") or "")
+        elif account is not None:
+            key = str(getattr(account, "email", "") or "")
+        return int(self._large_floor.get(key) or self.settings.large_message_bytes)
+
+    def attachment_floor(self, email: str | None = None) -> int:
+        account = self.active_account() if email is None else {"email": email}
+        key = ""
+        if isinstance(account, dict):
+            key = str(account.get("email") or "")
+        elif account is not None:
+            key = str(getattr(account, "email", "") or "")
+        return int(self._attachment_floor.get(key) or self.settings.large_attachment_bytes)
+
+    def peek_large_messages(self, email: str | None = None) -> list[dict] | None:
+        account = self.active_account() if email is None else {"email": email}
+        if not account or not account.get("email"):
+            return None
+        return self._large_message_cache.get(account["email"])
+
+    def peek_attachment_candidates(self, email: str | None = None) -> dict | None:
+        account = self.active_account() if email is None else {"email": email}
+        if not account or not account.get("email"):
+            return None
+        return self._attachment_cache.get(account["email"])
+
+    def _record_large_finds(self, email: str, overview: dict, progress=None, step: dict | None = None) -> None:
+        """Add large emails and large attachments to the scan the user just ran."""
+        filters = overview.setdefault("filters", {})
+        try:
+            large = self.fetch_large_messages(email, live=True)
+            filters["large_message"] = {
+                "count": len(large),
+                "bytes": sum(int(item.get("size_bytes") or 0) for item in large),
+                "estimated": False,
+                "minimum_bytes": self.large_message_floor(email),
+            }
+        except Exception as exc:
+            filters["large_message"] = {"count": 0, "bytes": None, "error": _size_failure(exc)}
+        if step is not None:
+            step["done"] = int(step.get("done") or 0) + 1
+            _emit_scan_progress(progress, done=int(step["done"]), total=int(step.get("total") or 0), text="Measuring large emails…")
+        try:
+            payload = self.fetch_attachment_candidates(email, live=True)
+            rows = payload.get("attachments") or []
+            filters["large_attachment"] = {
+                "count": len(rows),
+                "bytes": int(payload.get("estimated_bytes") or 0),
+                "estimated": False,
+                "minimum_bytes": int(payload.get("minimum_bytes") or self.attachment_floor(email)),
+            }
+        except Exception as exc:
+            filters["large_attachment"] = {"count": 0, "bytes": None, "error": _size_failure(exc)}
+        if step is not None:
+            step["done"] = int(step.get("done") or 0) + 1
+            _emit_scan_progress(progress, done=int(step["done"]), total=int(step.get("total") or 0), text="Measuring large attachments…")
+
     def fetch_large_messages(self, email: str | None = None, *, live: bool = False) -> list[dict]:
         """Emails at or above the large-message setting, without scanning the whole mailbox."""
         account = self._require_account(email)
         if not live:
             cached = self._large_message_cache.get(account.email)
-            if cached is not None:
+            if cached:
                 return cached
             report = self.last_report(account.email)
             if report and any("large_message" in item.flags for item in report.messages):
                 rows = self.large_messages(account.email)
-                self._remember_messages(account.email, rows)
-                self._large_message_cache[account.email] = rows
-                return rows
+                if rows:
+                    self._remember_messages(account.email, rows)
+                    self._large_message_cache[account.email] = rows
+                    return rows
         minimum = self.settings.large_message_bytes
         api = self._api(account.email)
-        ids = collect_message_ids(
-            api.list_messages,
-            query=f"larger:{minimum} -in:trash",
-            max_results=500,
-            limit=500,
-        )
-        raws = api.get_messages(ids, message_format="metadata", metadata_headers=["Subject", "From", "Date"])
-        rows = []
-        for raw in raws:
-            view = parse_gmail_message(
-                raw,
-                now=self.now(),
-                large_message_bytes=minimum,
-                large_attachment_bytes=self.settings.large_attachment_bytes,
+        rows: list[dict] = []
+        used = minimum
+        for floor in search_floors(minimum):
+            used = floor
+            ids = collect_message_ids(
+                api.list_messages,
+                query=f"{gmail_larger_than(floor)} -in:trash",
+                max_results=500,
+                limit=500,
             )
-            if view.size_bytes >= minimum:
-                rows.append(view.to_dict())
+            raws = (
+                api.get_messages(ids, message_format="metadata", metadata_headers=["Subject", "From", "Date"])
+                if ids
+                else []
+            )
+            rows = []
+            for raw in raws:
+                view = parse_gmail_message(
+                    raw,
+                    now=self.now(),
+                    large_message_bytes=floor,
+                    large_attachment_bytes=self.settings.large_attachment_bytes,
+                )
+                if view.size_bytes >= floor or view.size_bytes <= 0:
+                    rows.append(view.to_dict())
+            if rows:
+                break
         rows.sort(key=lambda item: item["size_bytes"], reverse=True)
+        self._large_floor[account.email] = used
         self._remember_messages(account.email, rows)
         self._large_message_cache[account.email] = rows
         return rows
@@ -1197,42 +2046,54 @@ class Controller:
         account = self._require_account(email)
         if not live:
             cached = self._attachment_cache.get(account.email)
-            if cached is not None:
+            if cached and cached.get("attachments"):
                 return cached
             report = self.last_report(account.email)
-            if report and report.messages:
+            if report and any(item.attachments for item in report.messages):
                 payload = self.attachment_candidates(account.email)
-                self._attachment_cache[account.email] = payload
-                return payload
+                if payload.get("attachments"):
+                    self._attachment_cache[account.email] = payload
+                    return payload
         minimum = self.settings.large_attachment_bytes
         api = self._api(account.email)
-        ids = collect_message_ids(
-            api.list_messages,
-            query=attachment_search_query(self.settings.attachment_extensions, minimum),
-            max_results=100,
-            limit=200,
-        )
-        raws = api.get_messages(ids, message_format="full")
-        messages = []
-        for raw in raws:
-            view = parse_gmail_message(
-                raw,
-                now=self.now(),
-                large_message_bytes=self.settings.large_message_bytes,
-                large_attachment_bytes=minimum,
+        rows: list[dict] = []
+        used = minimum
+        for floor in search_floors(minimum):
+            used = floor
+            ids = collect_message_ids(
+                api.list_messages,
+                query=attachment_search_query(self.settings.attachment_extensions, floor),
+                max_results=100,
+                limit=200,
             )
-            messages.append(view.to_dict())
-        self._remember_messages(account.email, messages)
-        rows = [
-            item
-            for item in matching_attachments(
-                messages,
-                extensions=self.settings.attachment_extensions,
-                excluded_message_ids=self.exclusions(account.email),
-            )
-            if int(item.get("size_bytes") or 0) >= minimum
-        ]
-        payload = {"attachments": rows, "estimated_bytes": estimate_cloud_bytes(rows)}
+            raws = api.get_messages(ids, message_format="full") if ids else []
+            messages = []
+            for raw in raws:
+                view = parse_gmail_message(
+                    raw,
+                    now=self.now(),
+                    large_message_bytes=self.settings.large_message_bytes,
+                    large_attachment_bytes=floor,
+                )
+                messages.append(view.to_dict())
+            self._remember_messages(account.email, messages)
+            rows = [
+                item
+                for item in matching_attachments(
+                    messages,
+                    extensions=self.settings.attachment_extensions,
+                    excluded_message_ids=self.exclusions(account.email),
+                )
+                if int(item.get("size_bytes") or 0) >= floor
+            ]
+            if rows:
+                break
+        self._attachment_floor[account.email] = used
+        payload = {
+            "attachments": rows,
+            "estimated_bytes": estimate_cloud_bytes(rows),
+            "minimum_bytes": used,
+        }
         self._attachment_cache[account.email] = payload
         return payload
 
@@ -1410,6 +2271,84 @@ class Controller:
         payload = result.to_dict()
         payload["already_gone"] = gone
         return payload
+
+    def move_selected_messages(
+        self,
+        email: str,
+        message_ids: list[str],
+        *,
+        confirmed: bool,
+        destination: str,
+        progress=None,
+    ) -> dict:
+        """Move the messages the user checked. Trash can be restored. This computer keeps a file and removes the Gmail copy."""
+        if destination not in {"trash", "local"}:
+            raise ValueError("Choose Trash or this computer.")
+        if not confirmed:
+            raise ConfirmationRequired("The selected messages stay until you choose Yes.")
+        account = self._require_account(email)
+        indexed = self.indexed_messages(account.email)
+        chosen = []
+        seen: set[str] = set()
+        for message_id in message_ids:
+            message_id = str(message_id)
+            if message_id in seen:
+                continue
+            seen.add(message_id)
+            item = indexed.get(message_id)
+            if item is None:
+                raise IsolationError("One or more messages are not in this account's list. Scan the folder again.")
+            chosen.append(item)
+        if not chosen:
+            raise ValueError("Select the messages that are still in the folder.")
+        api = self._api(account.email)
+        ids = [str(item.get("id") or item["id"]) for item in chosen]
+        if destination == "trash":
+            self._trash_page(api, ids)
+            self._forget_messages(account.email, ids)
+            self.activity.write(
+                "messages_moved",
+                f"Moved {len(ids)} selected message(s) to Trash. They can be restored for about 30 days.",
+                account=account.email,
+            )
+            _emit_folder_progress(progress, done=len(ids), total=len(ids), name="Selected mail", finished=True)
+            return {"moved": ids, "count": len(ids), "destination": "trash", "complete": True}
+        payload = self._token(account.email)
+        if not has_permanent_delete(payload.get("scopes")):
+            raise NeedsReconnect(PERMANENT_DELETE_REQUIRED)
+        if not hasattr(api, "get_raw_message"):
+            raise NeedsReconnect("This Gmail connection cannot save a full message on this computer.")
+        archive = LocalArchive(self._account_dir(account.email))
+        moved = []
+        for index, item in enumerate(chosen, start=1):
+            message_id = str(item.get("id") or "")
+            data = api.get_raw_message(message_id)
+            if not data:
+                raise Exception("Gmail did not return this message, so it was left in the folder.")
+            subject = str(item.get("subject") or _subject_from_raw(data) or "message")
+            archive.store(
+                account_email=account.email,
+                message_id=message_id,
+                thread_id=str(item.get("thread_id") or ""),
+                subject=subject,
+                sender=str(item.get("sender") or ""),
+                date=None,
+                filename=f"{subject}.eml",
+                mime_type="message/rfc822",
+                data=data,
+                confirmed=True,
+            )
+            self._delete_page(api, [message_id])
+            moved.append(message_id)
+            _emit_folder_progress(progress, done=index, total=len(chosen), name="Selected mail")
+        self._forget_messages(account.email, moved)
+        self.activity.write(
+            "messages_moved_local",
+            f"Saved {len(moved)} selected message(s) on this computer and removed them from Gmail.",
+            account=account.email,
+        )
+        _emit_folder_progress(progress, done=len(moved), total=len(chosen), name="Selected mail", finished=True)
+        return {"moved": moved, "count": len(moved), "destination": "local", "complete": True}
 
     def archive_local(self, email: str, items: list[dict], *, confirmed: bool) -> dict:
         if not confirmed:

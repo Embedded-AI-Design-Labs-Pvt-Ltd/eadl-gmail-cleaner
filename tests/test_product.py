@@ -1456,10 +1456,298 @@ def test_large_mail_and_attachments_load_without_a_full_scan(tmp_path: Path) -> 
     rows = controller.fetch_large_messages("a@gmail.com")
     assert rows[0]["id"] == "big"
     assert rows[0]["subject"] == "Video"
-    assert any(query.startswith("larger:5000000") for query in api.queries)
+    assert any(query.startswith("larger:5M") for query in api.queries)
     attachments = controller.fetch_attachment_candidates("a@gmail.com")
     assert attachments["attachments"][0]["filename"] == "deck.pdf"
     assert attachments["attachments"][0]["size_bytes"] == 12_000_000
+    assert any(query.startswith("larger:10M") and "filename:pdf" in query for query in api.queries)
+
+
+def test_category_scan_shows_large_emails_and_attachments(tmp_path: Path) -> None:
+    class Api:
+        def label_counts(self):
+            return {"profile": {"messagesTotal": 2}, "labels": {}}
+
+        def list_messages(self, query, token, max_results):
+            text = str(query)
+            if text.startswith("larger:5M") and "filename:" not in text:
+                return {"messages": [{"id": "big"}]}
+            if "filename:" in text:
+                return {"messages": [{"id": "file"}]}
+            return {"messages": []}
+
+        def get_messages(self, ids, message_format="metadata", metadata_headers=None):
+            if ids == ["file"]:
+                raw = _raw("file", ["INBOX"])
+                raw["sizeEstimate"] = 20_000_000
+                raw["payload"]["parts"] = [
+                    {"filename": "clip.mp4", "mimeType": "video/mp4", "body": {"size": 18_000_000, "attachmentId": "att"}}
+                ]
+                return [raw]
+            raw = _raw("big", ["INBOX"])
+            raw["sizeEstimate"] = 8_000_000
+            raw["payload"]["headers"][0]["value"] = "Video"
+            return [raw]
+
+    controller = _controller(tmp_path, Api())
+    controller.tokens.save(
+        "a@gmail.com",
+        {"access_token": "t", "refresh_token": "r", "expires_at": 9999999999, "email": "a@gmail.com", "scopes": DEFAULT_SCOPES, "session_token": "s"},
+    )
+    controller.accounts.add("a@gmail.com")
+    overview = controller.category_overview("a@gmail.com")
+    assert overview["filters"]["large_message"]["count"] == 1
+    assert overview["filters"]["large_message"]["bytes"] == 8_000_000
+    assert overview["filters"]["large_attachment"]["count"] == 1
+    assert overview["filters"]["large_attachment"]["bytes"] == 18_000_000
+    assert controller.peek_large_messages("a@gmail.com")[0]["subject"] == "Video"
+    assert controller.peek_attachment_candidates("a@gmail.com")["attachments"][0]["filename"] == "clip.mp4"
+
+
+def test_empty_five_megabyte_search_shows_mail_over_one_megabyte(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+
+        def label_counts(self):
+            return {"profile": {"messagesTotal": 2}, "labels": {}}
+
+        def list_messages(self, query, token, max_results):
+            self.queries.append(str(query))
+            if str(query).startswith("larger:1M"):
+                return {"messages": [{"id": "mid"}]}
+            return {"messages": []}
+
+        def get_messages(self, ids, message_format="metadata", metadata_headers=None):
+            raw = _raw("mid", ["INBOX"])
+            raw["sizeEstimate"] = 1_500_000
+            raw["payload"]["headers"][0]["value"] = "Statement"
+            raw["payload"]["parts"] = [
+                {"filename": "note.pdf", "mimeType": "application/pdf", "body": {"size": 1_200_000, "attachmentId": "att"}}
+            ]
+            return [raw]
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {"access_token": "t", "refresh_token": "r", "expires_at": 9999999999, "email": "a@gmail.com", "scopes": DEFAULT_SCOPES, "session_token": "s"},
+    )
+    controller.accounts.add("a@gmail.com")
+    overview = controller.category_overview("a@gmail.com")
+    assert overview["filters"]["large_message"]["count"] == 1
+    assert overview["filters"]["large_message"]["minimum_bytes"] == 1_000_000
+    assert overview["filters"]["large_attachment"]["count"] == 1
+    assert overview["filters"]["large_attachment"]["minimum_bytes"] == 1_000_000
+    assert any(query.startswith("larger:5M") for query in api.queries)
+    assert not any(query.startswith("larger:500K") for query in api.queries)
+
+
+def test_folder_size_is_read_again_when_gmail_limits_the_first_try(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.calls = 0
+
+        def list_messages(self, query, token, max_results):
+            return {"messages": [{"id": "a"}]}
+
+        def get_messages(self, ids, message_format="metadata", metadata_headers=None):
+            self.calls += 1
+            if self.calls == 1:
+                raise RuntimeError("Gmail API returned status 403")
+            return [{"id": "a", "sizeEstimate": 4000}]
+
+    controller = _controller(tmp_path, Api())
+    stat = {"count": 1, "bytes": None}
+    controller._measure_stat(Api(), stat, "in:trash")
+    assert stat["bytes"] == 4000
+    assert "error" not in stat
+
+
+def test_a_folder_is_deleted_one_page_at_a_time_and_can_continue(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.left = ["a", "b"]
+            self.deleted: list[str] = []
+            self.block_second = True
+
+        def list_messages(self, query, token, max_results):
+            if self.block_second and self.deleted:
+                raise RuntimeError("Gmail API returned status 403")
+            if not self.left:
+                return {"messages": []}
+            return {"messages": [{"id": self.left[0]}]}
+
+        def batch_delete(self, message_ids):
+            self.deleted.extend(message_ids)
+            self.left = [item for item in self.left if item not in message_ids]
+            return {}
+
+        def get_profile(self):
+            return {"messagesTotal": len(self.left)}
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES) + [MAIL_SCOPE],
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    first = controller.clear_folder("a@gmail.com", state="promotions", confirmed=True)
+    assert first["count"] == 1
+    assert first["complete"] is False
+    assert "continue" in first["stopped"].lower()
+    api.block_second = False
+    second = controller.clear_folder("a@gmail.com", state="promotions", confirmed=True)
+    assert second["complete"] is True
+    assert api.deleted == ["a", "b"]
+
+
+def test_erasing_a_folder_reports_percent_and_leaves_the_folder_at_zero(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.left = ["a", "b"]
+            self.queries: list[str] = []
+
+        def list_messages(self, query, token, max_results):
+            self.queries.append(str(query))
+            if not self.left:
+                return {"messages": []}
+            message_id = self.left.pop(0)
+            return {"messages": [{"id": message_id}]}
+
+        def batch_delete(self, message_ids):
+            return {}
+
+        def get_profile(self):
+            return {"messagesTotal": 0}
+
+    controller = _controller(tmp_path, Api())
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES) + [MAIL_SCOPE],
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    path = controller._overview_path("a@gmail.com")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps(
+            {
+                "categories": {"promotions": {"count": 2, "bytes": 800, "estimated": False}},
+                "user_folders": [{"id": "Label_9", "name": "Clients", "count": 1, "bytes": 400}],
+            }
+        ),
+        encoding="utf-8",
+    )
+    seen: list[int] = []
+    result = controller.clear_folder(
+        "a@gmail.com",
+        state="promotions",
+        confirmed=True,
+        progress=lambda payload: seen.append(int(payload["percent"])),
+    )
+    assert result["complete"] is True
+    assert seen[-1] == 100
+    assert any(0 < item < 100 for item in seen)
+    overview = json.loads(path.read_text(encoding="utf-8"))
+    assert "promotions" in overview["categories"]
+    assert overview["categories"]["promotions"]["count"] == 0
+    assert overview["categories"]["promotions"]["bytes"] == 0
+    assert overview["user_folders"][0]["name"] == "Clients"
+    user = controller.clear_folder("a@gmail.com", state="user:Label_9", confirmed=True)
+    assert user["complete"] is True
+    assert any(query == 'label:"Clients"' for query in controller.gmail_factory("a@gmail.com", {}).queries)
+    overview = json.loads(path.read_text(encoding="utf-8"))
+    assert overview["user_folders"][0]["name"] == "Clients"
+    assert overview["user_folders"][0]["count"] == 0
+    assert overview["user_folders"][0]["bytes"] == 0
+
+
+def test_moving_a_folder_to_this_computer_keeps_a_file_that_can_be_restored(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.left = ["m1"]
+
+        def list_messages(self, query, token, max_results):
+            if not self.left:
+                return {"messages": []}
+            return {"messages": [{"id": self.left[0]}]}
+
+        def get_raw_message(self, message_id):
+            return b"Subject: Hello there\r\n\r\nbody"
+
+        def batch_delete(self, message_ids):
+            self.left = [item for item in self.left if item not in message_ids]
+            return {}
+
+        def get_profile(self):
+            return {"messagesTotal": 0}
+
+    controller = _controller(tmp_path, Api())
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES) + [MAIL_SCOPE],
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    moved = controller.move_folder_to_local("a@gmail.com", state="updates", confirmed=True)
+    assert moved["complete"] is True
+    assert moved["count"] == 1
+    entries = controller.list_local_archives("a@gmail.com")
+    assert entries[0]["original_filename"].endswith(".eml")
+    dest = tmp_path / "restored"
+    result = controller.restore_local("a@gmail.com", entries[0]["id"], dest)
+    assert Path(result["path"]).read_bytes() == b"Subject: Hello there\r\n\r\nbody"
+
+
+def test_folder_preview_keeps_the_ids_when_gmail_refuses_the_size(tmp_path: Path) -> None:
+    class Api:
+        def list_messages(self, query, token, max_results):
+            return {"messages": [{"id": "a"}]}
+
+        def get_messages(self, ids, message_format="metadata", metadata_headers=None):
+            raise RuntimeError("Gmail API returned status 403")
+
+    controller = _controller(tmp_path, Api())
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES) + [MAIL_SCOPE],
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    path = controller._overview_path("a@gmail.com")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"categories": {"promotions": {"count": 1, "bytes": 5000}}}), encoding="utf-8")
+    preview = controller.preview_read_state_folder("a@gmail.com", state="promotions")
+    assert preview["count"] == 1
+    assert preview["bytes"] == 5000
+    assert controller._folder_plan[("a@gmail.com", "promotions")]["ids"] == ["a"]
 
 
 def test_missing_cloud_api_uses_a_demo_trial(tmp_path: Path) -> None:
@@ -1710,6 +1998,158 @@ def test_automatic_compresses_locally_and_cloud_needs_a_subscription(tmp_path: P
     moved = controller.free_gmail_space(confirmed=True)
     assert moved["trashed"] == ["a"]
     assert "does not add Google One" in result["gmail_space"]
+
+
+def test_listed_mailbox_folders_erase_contents_and_keep_the_folder(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+            self.deleted: list[str] = []
+            self.left = {"in:drafts": ["d1"], "is:important": ["i1"], "is:starred": ["s1"]}
+
+        def list_messages(self, query, token, max_results):
+            self.queries.append(str(query))
+            bucket = self.left.get(str(query), [])
+            if not bucket:
+                return {"messages": []}
+            return {"messages": [{"id": bucket.pop(0)}]}
+
+        def batch_delete(self, message_ids):
+            self.deleted.extend(message_ids)
+            return {}
+
+        def get_profile(self):
+            return {"messagesTotal": 0}
+
+        def label_counts(self):
+            return {
+                "profile": {"messagesTotal": 3},
+                "labels": {
+                    "DRAFT": {"messagesTotal": 1},
+                    "IMPORTANT": {"messagesTotal": 1},
+                    "STARRED": {"messagesTotal": 1},
+                    "INBOX": {"messagesTotal": 2},
+                },
+            }
+
+        def user_labels(self):
+            return [{"id": "Label_9", "name": "Clients", "type": "user", "messagesTotal": 1}]
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES) + [MAIL_SCOPE],
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    seen: list[int] = []
+    result = controller.clear_requested_folders(
+        "a@gmail.com",
+        confirmed=True,
+        progress=lambda payload: seen.append(int(payload["percent"])),
+    )
+    assert result["complete"] is True
+    assert seen[-1] == 100
+    assert api.deleted == ["d1", "i1", "s1"]
+    overview = json.loads(controller._overview_path("a@gmail.com").read_text(encoding="utf-8"))
+    for key in ("inbox", "drafts", "sent", "trash", "important", "spam", "starred", "scheduled", "all"):
+        assert overview["mailboxes"][key]["count"] == 0
+        assert overview["mailboxes"][key]["bytes"] == 0
+    assert overview["user_folders"][0]["name"] == "Clients"
+    assert overview["user_folders"][0]["count"] == 0
+    assert overview["user_folders"][0]["bytes"] == 0
+    assert 'label:"Clients"' in api.queries
+
+
+def test_a_scan_reports_percent_and_the_size_impact(tmp_path: Path) -> None:
+    class Api:
+        def label_counts(self):
+            return {
+                "profile": {"messagesTotal": 1},
+                "labels": {"INBOX": {"messagesTotal": 1}, "SPAM": {"messagesTotal": 0}},
+            }
+
+        def list_messages(self, query, token, max_results):
+            if query == "in:inbox":
+                return {"messages": [{"id": "a"}]}
+            return {"messages": []}
+
+        def get_messages(self, ids, message_format="minimal", metadata_headers=None):
+            return [{"id": item, "sizeEstimate": 1000} for item in ids]
+
+        def about_storage(self):
+            return {"storageQuota": {"usage": "5000", "limit": "15000000000"}}
+
+    controller = _controller(tmp_path, Api())
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES),
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    path = controller._overview_path("a@gmail.com")
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(
+        json.dumps({"inbox": {"count": 4, "bytes": 5000}, "storage_used_bytes": 9000}),
+        encoding="utf-8",
+    )
+    seen: list[int] = []
+    result = controller.category_overview(
+        "a@gmail.com",
+        progress=lambda payload: seen.append(int(payload["percent"])),
+    )
+    assert seen[0] == 0
+    assert seen[-1] == 100
+    assert any(0 < item < 100 for item in seen)
+    assert result["inbox"]["bytes"] == 1000
+    assert result["inbox"]["impact_bytes"] == 4000
+    assert result["size_impact_bytes"] == 4000
+    assert result["categories"]["spam"]["bytes"] == 0
+
+
+def test_selected_remaining_messages_can_be_moved_to_trash(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.trashed: list[str] = []
+
+        def batch_modify(self, ids, add_labels, remove_labels):
+            assert add_labels == ["TRASH"]
+            self.trashed.extend(ids)
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES),
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    controller._remember_messages("a@gmail.com", [{"id": "keep", "subject": "Stay"}, {"id": "go", "subject": "Leave"}])
+    result = controller.move_selected_messages("a@gmail.com", ["go"], confirmed=True, destination="trash")
+    assert result["complete"] is True
+    assert result["moved"] == ["go"]
+    assert api.trashed == ["go"]
+    assert "go" not in controller.indexed_messages("a@gmail.com")
+    assert "keep" in controller.indexed_messages("a@gmail.com")
 
 
 def test_example_catalog_has_no_assumed_cloud_price() -> None:
