@@ -85,6 +85,7 @@ class Controller:
         self.last_automatic: dict | None = None
         self._listed_messages: dict[str, dict[str, dict]] = {}
         self._deeper_page: dict[str, str | None] = {}
+        self._state_page: dict[str, dict[str, str | None]] = {}
         self._large_message_cache: dict[str, list[dict]] = {}
         self._attachment_cache: dict[str, dict] = {}
         self._startup = evaluate_startup(package_dir, scan_root=scan_root if scan_root is not None else package_dir)
@@ -508,6 +509,110 @@ class Controller:
             "shown": len(rows),
             "mailbox_messages": mailbox_messages,
             "more": bool(self._deeper_page.get(account.email)),
+        }
+
+    def fetch_read_state(self, email: str | None = None, *, state: str, limit: int = 100, continue_scan: bool = False) -> dict:
+        """One page of unread or read mail that can be permanently deleted."""
+        if state not in {"unread", "read"}:
+            raise ValueError("Choose unread or read.")
+        account = self._require_account(email)
+        api = self._api(account.email)
+        bounded = max(1, min(int(limit), 100))
+        pages = self._state_page.setdefault(account.email, {})
+        token = pages.get(state) if continue_scan else None
+        if continue_scan and not token:
+            return {"email": account.email, "state": state, "messages": [], "shown": 0, "more": False}
+        query = "is:unread" if state == "unread" else "-is:unread"
+        query = f"{query} -in:trash -is:starred -is:important"
+        page = api.list_messages(query, token, bounded)
+        ids = [str(item.get("id")) for item in (page.get("messages") or []) if item.get("id")]
+        pages[state] = page.get("nextPageToken") or None
+        raws = api.get_messages(ids, message_format="metadata", metadata_headers=["Subject", "From", "Date"]) if ids else []
+        rows = [
+            parse_gmail_message(
+                raw,
+                now=self.now(),
+                large_message_bytes=self.settings.large_message_bytes,
+                large_attachment_bytes=self.settings.large_attachment_bytes,
+            ).to_dict()
+            for raw in raws
+        ]
+        self._remember_messages(account.email, rows)
+        self.activity.write(
+            "read_state_listed",
+            f"Listed {len(rows)} {state} message(s) for permanent delete. Starred and important mail stayed out of the list.",
+            account=account.email,
+        )
+        return {
+            "email": account.email,
+            "state": state,
+            "messages": [
+                {
+                    "id": item["id"],
+                    "size_bytes": item["size_bytes"],
+                    "subject": item.get("subject") or "",
+                    "sender": item.get("sender") or "",
+                }
+                for item in rows
+            ],
+            "shown": len(rows),
+            "more": bool(pages.get(state)),
+        }
+
+    def record_removal(self, email: str, *, kind: str, items: list[dict]) -> dict:
+        """Remember size and content of mail that was permanently deleted on this computer."""
+        account = self._require_account(email)
+        cleaned = []
+        for item in items:
+            content = str(item.get("content") or "").strip() or "(no subject)"
+            cleaned.append({"content": content[:180], "size_bytes": int(item.get("size_bytes") or 0)})
+        path = self.root / "removals.json"
+        store: dict = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                loaded = {}
+            if isinstance(loaded, dict):
+                store = loaded
+        current = store.get(account.email) if isinstance(store.get(account.email), dict) else {}
+        batch_bytes = sum(item["size_bytes"] for item in cleaned)
+        current["total_bytes"] = int(current.get("total_bytes") or 0) + batch_bytes
+        current["total_count"] = int(current.get("total_count") or 0) + len(cleaned)
+        current["latest"] = {
+            "kind": kind,
+            "at": self.now().isoformat(),
+            "bytes": batch_bytes,
+            "count": len(cleaned),
+            "items": cleaned[:100],
+        }
+        store[account.email] = current
+        path.write_text(json.dumps(store, indent=2), encoding="utf-8")
+        self.activity.write(
+            "removal_recorded",
+            f"Permanently removed {len(cleaned)} {kind} item(s), {batch_bytes} bytes. They cannot be restored.",
+            account=account.email,
+        )
+        return current
+
+    def removal_summary(self, email: str | None) -> dict:
+        empty = {"total_bytes": 0, "total_count": 0, "latest": None}
+        if not email:
+            return empty
+        path = self.root / "removals.json"
+        if not path.exists():
+            return empty
+        try:
+            store = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return empty
+        current = store.get(email) if isinstance(store, dict) else None
+        if not isinstance(current, dict):
+            return empty
+        return {
+            "total_bytes": int(current.get("total_bytes") or 0),
+            "total_count": int(current.get("total_count") or 0),
+            "latest": current.get("latest") if isinstance(current.get("latest"), dict) else None,
         }
 
     def _mailbox_message_count(self, api) -> int | None:
@@ -1219,6 +1324,7 @@ class Controller:
             "gmail_limit_bytes": gmail_limit,
             "gmail_messages": scanned if overview or report else None,
             "configured": self.startup_status().ok,
+            "removed": self.removal_summary(active["email"] if active else None),
         }
 
     def privacy_text(self) -> str:

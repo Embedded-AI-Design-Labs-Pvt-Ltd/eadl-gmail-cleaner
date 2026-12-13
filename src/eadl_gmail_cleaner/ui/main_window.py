@@ -383,6 +383,7 @@ class MainWindow(QMainWindow):
             ("cloud", "Cloud archive"),
             ("gmail", "Gmail storage"),
             ("plan", "Subscription"),
+            ("removed", "Permanently removed"),
         ]
         for index, (key, title) in enumerate(labels):
             card, value = self._card(title, "—")
@@ -422,6 +423,13 @@ class MainWindow(QMainWindow):
         free.setObjectName("secondary")
         free.clicked.connect(self._free_gmail_space)
         layout.addWidget(free, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addWidget(self._title("Removed from Gmail"))
+        self.removed_status = QLabel("Nothing has been permanently deleted from this Gmail account yet.")
+        self.removed_status.setWordWrap(True)
+        layout.addWidget(self.removed_status)
+        self.removed_table = self._table(["Content", "Size"])
+        self.removed_table.setMaximumHeight(240)
+        layout.addWidget(self.removed_table)
         layout.addStretch(1)
         return self._scroll(page)
 
@@ -440,6 +448,7 @@ class MainWindow(QMainWindow):
         self.dash_cards["cloud"].setText(str(cloud))
         self.dash_cards["gmail"].setText(self._gmail_storage_text(data))
         self.dash_cards["plan"].setText(str(data["subscription"])[:180])
+        self._paint_removed(data.get("removed") or {})
         roster = self._roster_or_empty()
         self._paint_roster(roster)
         pending = [
@@ -450,6 +459,31 @@ class MainWindow(QMainWindow):
         if pending and not getattr(self, "_roster_autoscan_started", False):
             self._roster_autoscan_started = True
             self._scan_roster()
+
+    def _paint_removed(self, removed: dict) -> None:
+        if not hasattr(self, "removed_table"):
+            return
+        latest = removed.get("latest") if isinstance(removed.get("latest"), dict) else None
+        total = int(removed.get("total_bytes") or 0)
+        self.dash_cards["removed"].setText(format_bytes(total))
+        if not latest or not latest.get("items"):
+            self.removed_status.setText("Nothing has been permanently deleted from this Gmail account yet.")
+            self._fill(self.removed_table, [])
+            return
+        kind = str(latest.get("kind") or "mail")
+        self.removed_status.setText(
+            f"Latest removal: {int(latest.get('count') or 0)} {kind} item(s), "
+            f"{format_bytes(int(latest.get('bytes') or 0))}. "
+            f"Total permanently removed: {format_bytes(total)}. "
+            "They are not in Trash and cannot be restored."
+        )
+        self._fill(
+            self.removed_table,
+            [
+                [str(item.get("content") or ""), format_bytes(int(item.get("size_bytes") or 0))]
+                for item in latest.get("items") or []
+            ],
+        )
 
     def _roster_or_empty(self) -> dict:
         try:
@@ -686,6 +720,33 @@ class MainWindow(QMainWindow):
         button.clicked.connect(self._run_scan)
         layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addWidget(self._muted(
+            "Show unread or Show read lists that mail, one page at a time. "
+            "Starred and important mail stay off this list. "
+            "Select rows, or choose Select all, then Delete selected. "
+            "Yes removes the selected messages immediately. They do not go to Trash and cannot be restored. "
+            "The dashboard then shows the size and content that was removed."
+        ))
+        self.state_status = QLabel("Unread and read mail have not been listed.")
+        self.state_status.setWordWrap(True)
+        self._state_rows = []
+        self._state_kind = ""
+        layout.addWidget(self.state_status)
+        self.state_table = self._table(["", "Subject", "Sender", "Size", "Id"])
+        layout.addWidget(self.state_table)
+        state_row = QHBoxLayout()
+        for label, slot, primary in (
+            ("Show unread", lambda: self._run_read_state("unread", continue_scan=False), True),
+            ("Show read", lambda: self._run_read_state("read", continue_scan=False), False),
+            ("More", lambda: self._run_read_state(self._state_kind or "unread", continue_scan=True), False),
+            ("Select all", lambda: self._set_checks(self.state_table, True), False),
+            ("Delete selected", self._delete_read_state, False),
+        ):
+            state_button = QPushButton(label)
+            state_button.setObjectName("primary" if primary else "secondary")
+            state_button.clicked.connect(slot)
+            state_row.addWidget(state_button)
+        layout.addLayout(state_row)
+        layout.addWidget(self._muted(
             "Deeper scan lists message ids and sizes for the active Gmail account, one page at a time. "
             "Select rows, then open them in Cleanup."
         ))
@@ -817,6 +878,106 @@ class MainWindow(QMainWindow):
             self.deeper_status.setText("Select one or more message ids, then clean them.")
             return
         self._load_cleanup(ids)
+
+    def _run_read_state(self, state: str, *, continue_scan: bool) -> None:
+        if state not in {"unread", "read"}:
+            self.state_status.setText("Choose Show unread or Show read first.")
+            return
+        active = self.controller.active_account()
+        if not active:
+            self.state_status.setText("Connect a Gmail account before listing unread or read mail.")
+            return
+        self._state_kind = state
+        self.state_status.setText(f"Reading {state} mail…")
+        self._state_worker = _Worker(
+            lambda: self.controller.fetch_read_state(state=state, continue_scan=continue_scan)
+        )
+        self._state_worker.ok.connect(lambda result: self._paint_state(result, append=continue_scan))
+        self._state_worker.err.connect(lambda message: self.state_status.setText(message))
+        self._state_worker.start()
+
+    def _paint_state(self, result: dict, *, append: bool) -> None:
+        incoming = list(result.get("messages") or [])
+        if append:
+            known = {item["id"] for item in self._state_rows}
+            incoming = list(self._state_rows) + [item for item in incoming if item["id"] not in known]
+        self._state_rows = incoming
+        self._state_kind = str(result.get("state") or self._state_kind)
+        self._fill(
+            self.state_table,
+            [
+                ["", item.get("subject") or "(no subject)", item.get("sender") or "", format_bytes(item.get("size_bytes") or 0), item["id"]]
+                for item in incoming
+            ],
+            check_column=0,
+        )
+        more = " More are available." if result.get("more") else ""
+        self.state_status.setText(
+            f"Showing {len(incoming)} {self._state_kind} message(s). Starred and important mail are not listed.{more}"
+        )
+
+    def _delete_read_state(self) -> None:
+        active = self.controller.active_account()
+        ids = self._checked_ids(self.state_table, 4)
+        rows = {item["id"]: item for item in self._state_rows}
+        if not active or not ids:
+            self.state_status.setText("Select unread or read mail, or choose Select all, then Delete selected.")
+            return
+        try:
+            preview = self.controller.permanent_delete_preview(active["email"], ids, require_trash=False)
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete selected", str(exc))
+            return
+        kind = self._state_kind or "mail"
+        answer = QMessageBox.question(
+            self,
+            "Delete selected",
+            f"Permanently delete {preview['count']} {kind} message(s) ({format_bytes(preview['bytes'])})?\n\n"
+            "Yes removes them from Gmail now. They do not go to Trash and cannot be restored.\n"
+            "No leaves them where they are.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        email = active["email"]
+        try:
+            self._ensure_permanent_delete(email)
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete selected", str(exc))
+            return
+
+        def job() -> dict:
+            return self.controller.permanent_delete(email, ids, confirmed=True, require_trash=False)
+
+        def finished(result: dict) -> None:
+            self._show_removal(email, kind, ids, rows, result, content_key="subject")
+
+        self.state_status.setText(f"Permanently deleting the selected {kind} mail…")
+        self._state_delete_worker = _Worker(job)
+        self._state_delete_worker.ok.connect(finished)
+        self._state_delete_worker.err.connect(lambda message: QMessageBox.warning(self, "Delete selected", message))
+        self._state_delete_worker.start()
+
+    def _show_removal(self, email: str, kind: str, ids: list[str], rows: dict, result: dict, *, content_key: str) -> None:
+        gone = set(result.get("deleted") or []) | set(result.get("already_gone") or [])
+        items = []
+        for message_id in ids:
+            if message_id not in gone:
+                continue
+            row = rows.get(message_id) or {}
+            if content_key == "filename":
+                content = row.get("content") or row.get("filename") or "(no name)"
+                size = row.get("size_bytes") or 0
+                items.append({"content": content, "size_bytes": size})
+            else:
+                subject = row.get("subject") or "(no subject)"
+                sender = row.get("sender") or ""
+                content = f"{subject} — {sender}" if sender else subject
+                items.append({"content": content, "size_bytes": row.get("size_bytes") or 0})
+        if items:
+            self.controller.record_removal(email, kind=kind, items=items)
+        self._show_feature("dashboard")
 
     def _page_large(self) -> QWidget:
         page, layout = self._feature("Large emails")
@@ -1028,9 +1189,10 @@ class MainWindow(QMainWindow):
     def _page_attachments(self) -> QWidget:
         page, layout = self._feature("Large attachments")
         layout.addWidget(self._muted(
-            "Delete selected without Trash asks Yes or No. "
-            "Yes removes the selected emails and their attachments from Gmail. "
-            "They do not go to Trash and cannot be restored."
+            "Select all, or tick the attachments you want, then choose Delete selected. "
+            "Yes removes those emails and their attachments immediately. "
+            "They do not go to Trash and cannot be restored. "
+            "The dashboard then shows the file name and size that was removed."
         ))
         self.attach_banner = QLabel("")
         self.attach_banner.setWordWrap(True)
@@ -1040,14 +1202,20 @@ class MainWindow(QMainWindow):
         self.attach_table = self._table(["", "File", "Size", "Sender", "Subject", "Date", "Id"])
         layout.addWidget(self.attach_table)
         actions = QHBoxLayout()
+        select = QPushButton("Select all")
+        select.setObjectName("secondary")
+        select.clicked.connect(lambda: self._set_checks(self.attach_table, True))
+        clear = QPushButton("Clear")
+        clear.setObjectName("secondary")
+        clear.clicked.connect(lambda: self._set_checks(self.attach_table, False))
+        wipe = QPushButton("Delete selected")
+        wipe.setObjectName("primary")
+        wipe.clicked.connect(self._delete_attachments_without_trash)
         button = QPushButton("Archive selected locally")
         button.setObjectName("secondary")
         button.clicked.connect(self._archive_selected_local)
-        wipe = QPushButton("Delete selected without Trash")
-        wipe.setObjectName("primary")
-        wipe.clicked.connect(self._delete_attachments_without_trash)
-        actions.addWidget(wipe)
-        actions.addWidget(button)
+        for action in (select, clear, wipe, button):
+            actions.addWidget(action)
         layout.addLayout(actions)
         return page
 
@@ -1129,9 +1297,20 @@ class MainWindow(QMainWindow):
         except Exception as exc:
             QMessageBox.warning(self, "Delete without Trash", str(exc))
             return
+        chosen_items = []
+        for row, item in enumerate(getattr(self, "_attachment_rows", [])):
+            box = self.attach_table.cellWidget(row, 0)
+            if isinstance(box, QCheckBox) and box.isChecked():
+                chosen_items.append(
+                    {
+                        "id": str(item.get("message_id") or ""),
+                        "content": item.get("filename") or item.get("subject") or "(no name)",
+                        "size_bytes": int(item.get("size_bytes") or 0),
+                    }
+                )
         answer = QMessageBox.question(
             self,
-            "Delete without Trash",
+            "Delete selected",
             f"Permanently delete {preview['count']} email(s) ({format_bytes(preview['bytes'])}) and their attachments?\n\n"
             "Yes removes them from Gmail now. They do not go to Trash and cannot be restored.\n"
             "No leaves them where they are.",
@@ -1151,17 +1330,12 @@ class MainWindow(QMainWindow):
             return self.controller.permanent_delete(email, ids, confirmed=True, require_trash=False)
 
         def finished(result: dict) -> None:
-            deleted = result.get("deleted") or []
-            gone = result.get("already_gone") or []
-            lines = []
-            if deleted:
-                lines.append(f"Permanently deleted {len(deleted)} email(s) and their attachments. They are not in Trash and cannot be restored.")
-            if gone:
-                lines.append(f"{len(gone)} were already gone from Gmail.")
-            if not lines:
-                lines.append("No mail was permanently deleted.")
-            QMessageBox.information(self, "Delete without Trash", " ".join(lines))
-            self._reload_attachments()
+            gone = set(result.get("deleted") or []) | set(result.get("already_gone") or [])
+            items = [item for item in chosen_items if item["id"] in gone]
+            if items:
+                self.controller.record_removal(email, kind="attachments", items=items)
+            self._attachment_payload = None
+            self._show_feature("dashboard")
 
         self.attach_banner.setText("Permanently deleting the selected emails and attachments…")
         self._attach_delete_worker = _Worker(job)

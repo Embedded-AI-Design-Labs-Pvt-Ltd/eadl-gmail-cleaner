@@ -592,6 +592,83 @@ def test_large_mail_can_be_deleted_without_trash(tmp_path: Path) -> None:
     assert controller._large_message_cache["a@gmail.com"] == []
 
 
+def test_unread_and_read_delete_is_listed_with_size_and_content(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.queries: list[str] = []
+            self.deleted: list[str] = []
+
+        def list_messages(self, query, token, max_results):
+            self.queries.append(query)
+            if token:
+                return {"messages": [{"id": "u2"}]}
+            if query.startswith("is:unread"):
+                return {"messages": [{"id": "u1"}], "nextPageToken": "next"}
+            return {"messages": [{"id": "r1"}]}
+
+        def get_messages(self, message_ids, message_format="metadata", metadata_headers=None):
+            rows = []
+            for message_id in message_ids:
+                labels = ["INBOX", "UNREAD"] if str(message_id).startswith("u") else ["INBOX"]
+                raw = _raw(message_id, labels)
+                raw["payload"]["headers"][0]["value"] = f"Subject {message_id}"
+                raw["sizeEstimate"] = 2500 if message_id == "u1" else 800
+                rows.append(raw)
+            return rows
+
+        def message_labels(self, message_id):
+            if message_id in self.deleted:
+                raise MessageGone("That message is already gone from Gmail.")
+            return {"id": message_id, "label_ids": ["INBOX"]}
+
+        def delete_message(self, message_id):
+            self.deleted.append(message_id)
+            return {}
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES) + [MAIL_SCOPE],
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    with pytest.raises(ValueError, match="unread or read"):
+        controller.fetch_read_state(state="spam")
+    unread = controller.fetch_read_state("a@gmail.com", state="unread")
+    assert api.queries[0] == "is:unread -in:trash -is:starred -is:important"
+    assert unread["messages"][0]["id"] == "u1"
+    assert unread["messages"][0]["subject"] == "Subject u1"
+    assert unread["messages"][0]["size_bytes"] == 2500
+    assert unread["more"] is True
+    more = controller.fetch_read_state("a@gmail.com", state="unread", continue_scan=True)
+    assert more["messages"][0]["id"] == "u2"
+    read = controller.fetch_read_state("a@gmail.com", state="read")
+    assert read["messages"][0]["id"] == "r1"
+    assert api.queries[-1] == "-is:unread -in:trash -is:starred -is:important"
+    deleted = controller.permanent_delete("a@gmail.com", ["u1"], confirmed=True, require_trash=False)
+    assert deleted["deleted"] == ["u1"]
+    controller.record_removal(
+        "a@gmail.com",
+        kind="unread",
+        items=[{"content": "Subject u1 — Ada <ada@example.com>", "size_bytes": 2500}],
+    )
+    controller.record_removal("a@gmail.com", kind="attachments", items=[{"content": "clip.mp4", "size_bytes": 400}])
+    removed = controller.dashboard()["removed"]
+    assert removed["total_bytes"] == 2900
+    assert removed["total_count"] == 2
+    assert removed["latest"]["kind"] == "attachments"
+    assert removed["latest"]["bytes"] == 400
+    assert removed["latest"]["items"][0]["content"] == "clip.mp4"
+    assert "clip.mp4" not in controller.activity.read("a@gmail.com")[-1]["detail"]
+
+
 def test_delete_without_trash_retries_when_gmail_keeps_the_message(tmp_path: Path) -> None:
     class Api:
         def __init__(self) -> None:
