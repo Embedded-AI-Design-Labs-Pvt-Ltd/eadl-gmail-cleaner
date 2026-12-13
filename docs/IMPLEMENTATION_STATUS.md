@@ -1,6 +1,6 @@
 # Implementation status
 
-The workspace was empty when this version was built. There was no earlier Gmail cleaner to preserve. Version 2.0.0 was added as a runnable desktop application and API.
+The workspace was empty when this version was built. There was no earlier Gmail cleaner to preserve. Version 2.0.0 was added as a runnable desktop application and API. Version 2.1.0 adds a local date-of-birth and mobile-number step, a dashboard list of up to 10 connected Gmail accounts, and a paged deeper scan of message ids and sizes. Those details are not used to search Google for addresses.
 
 ## Done in this tree
 

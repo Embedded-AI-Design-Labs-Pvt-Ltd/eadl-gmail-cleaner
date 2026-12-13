@@ -2,7 +2,7 @@
 ; Install Inno Setup, build with packaging\build_windows.ps1, then compile this script.
 
 #define AppName "EADL Gmail Cleaner"
-#define AppVersion "2.0.0"
+#define AppVersion "2.1.0"
 #define AppPublisher "Embedded AI Design Labs Pvt Ltd"
 #define AppURL "https://www.embedailabs.com"
 
@@ -14,7 +14,7 @@ AppPublisher={#AppPublisher}
 AppPublisherURL={#AppURL}
 DefaultDirName={autopf}\EADL\Gmail Cleaner
 DefaultGroupName=EADL
-OutputBaseFilename=EADL-Gmail-Cleaner-2.0.0-Setup
+OutputBaseFilename=EADL-Gmail-Cleaner-2.1.0-Setup
 Compression=lzma2
 SolidCompression=yes
 WizardStyle=modern

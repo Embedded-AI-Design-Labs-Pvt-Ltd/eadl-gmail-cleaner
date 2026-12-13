@@ -2,7 +2,7 @@
 
 ## Identity
 
-Google collects the password. The desktop code builds an OAuth URL with PKCE, a random state, and a loopback redirect bound to `127.0.0.1`. A mismatched state is rejected. The client secret stays on the API. Tokens are written through the operating system credential store. If that store fails, the app stops. It does not fall back to a plaintext token file.
+The date of birth and mobile number are saved in the local app data folder. They are not sent to Google and they do not look up Gmail addresses. Google collects the password. The desktop code builds an OAuth URL with PKCE, a random state, and a loopback redirect bound to `127.0.0.1`. A mismatched state is rejected. The client secret stays on the API. Tokens are written through the operating system credential store. If that store fails, the app stops. It does not fall back to a plaintext token file.
 
 Logs and the activity history pass through a redaction filter for access tokens, refresh tokens, bearer values, and client secrets.
 

@@ -7,7 +7,8 @@ import time
 from datetime import datetime, timezone
 from pathlib import Path
 
-from eadl_gmail_cleaner.accounts.manager import Account, AccountManager, normalize_email
+from eadl_gmail_cleaner.accounts.manager import MAX_ACCOUNTS, Account, AccountManager, normalize_email
+from eadl_gmail_cleaner.accounts.owner import load_owner, save_owner
 from eadl_gmail_cleaner.billing.google_offer import offer_for_quota
 from eadl_gmail_cleaner.archive.checksum import maybe_decompress
 from eadl_gmail_cleaner.archive.local_store import LocalArchive
@@ -18,7 +19,7 @@ from eadl_gmail_cleaner.config.settings import (
     load_user_settings,
     save_user_settings,
 )
-from eadl_gmail_cleaner.errors import ConfirmationRequired, IsolationError, NeedsReconnect
+from eadl_gmail_cleaner.errors import ConfirmationRequired, IsolationError, MessageGone, NeedsReconnect
 from eadl_gmail_cleaner.gmail.attachments import attachment_search_query, estimate_cloud_bytes, matching_attachments
 from eadl_gmail_cleaner.gmail.classifier import overview_from_labels
 from eadl_gmail_cleaner.gmail.cleanup import execute_permanent_delete, execute_trash, preview_cleanup, preview_permanent_delete
@@ -78,10 +79,12 @@ class Controller:
         self.tokens = token_store if token_store is not None else KeyringTokenStore()
         self.gmail_factory = gmail_factory
         self.accounts = AccountManager(self.root / "accounts.json")
+        self._owner_path = self.root / "owner.json"
         self.settings = load_user_settings(self.root / "settings.json")
         self.activity = ActivityLog(self.root / "activity.jsonl")
         self.last_automatic: dict | None = None
         self._listed_messages: dict[str, dict[str, dict]] = {}
+        self._deeper_page: dict[str, str | None] = {}
         self._large_message_cache: dict[str, list[dict]] = {}
         self._attachment_cache: dict[str, dict] = {}
         self._startup = evaluate_startup(package_dir, scan_root=scan_root if scan_root is not None else package_dir)
@@ -95,6 +98,14 @@ class Controller:
 
     def privacy_accepted(self) -> bool:
         return bool(self.settings.privacy_accepted_at)
+
+    def owner_profile(self) -> dict | None:
+        return load_owner(self._owner_path)
+
+    def save_owner_profile(self, date_of_birth: str, mobile: str) -> dict:
+        profile = save_owner(self._owner_path, date_of_birth, mobile, today=self.now().date())
+        self.activity.write("owner_profile_saved", "The date of birth and mobile number were saved on this computer.")
+        return {"saved": True, "date_of_birth": profile["date_of_birth"]}
 
     def accept_privacy(self) -> None:
         self.settings.privacy_accepted_at = self.now().isoformat()
@@ -393,6 +404,119 @@ class Controller:
         self.activity.write("category_overview", overview["note"], account=account.email)
         return overview
 
+    def account_roster(self, *, measure: bool = False) -> dict:
+        """Up to ten Gmail accounts already connected on this computer."""
+        if self.owner_profile() is None:
+            raise ConfirmationRequired(
+                "Enter the date of birth and the mobile number registered with Gmail before the account list is shown."
+            )
+        cache = self._load_roster_cache()
+        rows = []
+        for account in self.list_accounts()[:MAX_ACCOUNTS]:
+            cached = cache.get(account["email"]) if isinstance(cache.get(account["email"]), dict) else {}
+            messages = cached.get("messages")
+            size_bytes = cached.get("size_bytes")
+            report = self.last_report(account["email"])
+            overview = self.last_overview(account["email"])
+            if report is not None and report.total_bytes:
+                size_bytes = report.total_bytes
+            elif overview and overview.get("total_bytes"):
+                size_bytes = int(overview.get("total_bytes") or 0)
+            if messages is None and overview and overview.get("scanned") is not None:
+                messages = int(overview.get("scanned") or 0)
+            if measure:
+                try:
+                    api = self._api(account["email"])
+                    if hasattr(api, "get_profile"):
+                        profile = api.get_profile() or {}
+                        if profile.get("messagesTotal") is not None:
+                            messages = int(profile.get("messagesTotal") or 0)
+                except Exception:
+                    pass
+                cache[account["email"]] = {"messages": messages, "size_bytes": size_bytes}
+            rows.append(
+                {
+                    "email": account["email"],
+                    "status": account["status"],
+                    "messages": messages,
+                    "size_bytes": size_bytes,
+                    "active": account["email"] == self.accounts.active_email,
+                }
+            )
+        if measure:
+            self._save_roster_cache(cache)
+            self.activity.write("account_roster", f"Read message counts for {len(rows)} connected Gmail account(s).")
+        return {"accounts": rows, "limit": MAX_ACCOUNTS, "shown": len(rows)}
+
+    def deeper_scan(self, email: str | None = None, *, limit: int = 100, continue_scan: bool = False) -> dict:
+        """List one page of message ids and sizes so the selected mailbox can be cleaned."""
+        account = self._require_account(email)
+        api = self._api(account.email)
+        bounded = max(1, min(int(limit), 100))
+        token = self._deeper_page.get(account.email) if continue_scan else None
+        mailbox_messages = self._mailbox_message_count(api)
+        if continue_scan and not token:
+            return {
+                "email": account.email,
+                "messages": [],
+                "shown": 0,
+                "mailbox_messages": mailbox_messages,
+                "more": False,
+            }
+        page = api.list_messages("in:anywhere", token, bounded)
+        ids = [str(item.get("id")) for item in (page.get("messages") or []) if item.get("id")]
+        self._deeper_page[account.email] = page.get("nextPageToken") or None
+        raws = api.get_messages(ids, message_format="metadata", metadata_headers=["Subject", "From", "Date"]) if ids else []
+        rows = [
+            parse_gmail_message(
+                raw,
+                now=self.now(),
+                large_message_bytes=self.settings.large_message_bytes,
+                large_attachment_bytes=self.settings.large_attachment_bytes,
+            ).to_dict()
+            for raw in raws
+        ]
+        self._remember_messages(account.email, rows)
+        self.activity.write(
+            "deeper_scan",
+            f"Listed {len(rows)} message id(s) and sizes for cleanup selection.",
+            account=account.email,
+        )
+        return {
+            "email": account.email,
+            "messages": [
+                {"id": item["id"], "size_bytes": item["size_bytes"], "subject": item.get("subject") or "", "sender": item.get("sender") or ""}
+                for item in rows
+            ],
+            "shown": len(rows),
+            "mailbox_messages": mailbox_messages,
+            "more": bool(self._deeper_page.get(account.email)),
+        }
+
+    def _mailbox_message_count(self, api) -> int | None:
+        if not hasattr(api, "get_profile"):
+            return None
+        profile = api.get_profile() or {}
+        if profile.get("messagesTotal") is None:
+            return None
+        return int(profile.get("messagesTotal") or 0)
+
+    def _roster_cache_path(self) -> Path:
+        return self.root / "roster_cache.json"
+
+    def _load_roster_cache(self) -> dict:
+        path = self._roster_cache_path()
+        if not path.exists():
+            return {}
+        try:
+            data = json.loads(path.read_text(encoding="utf-8"))
+        except (OSError, json.JSONDecodeError):
+            return {}
+        return data if isinstance(data, dict) else {}
+
+    def _save_roster_cache(self, cache: dict) -> None:
+        self._roster_cache_path().write_text(json.dumps(cache, indent=2), encoding="utf-8")
+
     def run_automatic(self, email: str | None = None) -> dict:
         """Scan, move suggested mail to Trash, then compress large attachments locally."""
         from eadl_gmail_cleaner.gmail.classifier import is_suggested_cleanup
@@ -671,13 +795,13 @@ class Controller:
         )
         return result.to_dict()
 
-    def permanent_delete_preview(self, email: str, message_ids: list[str]) -> dict:
+    def permanent_delete_preview(self, email: str, message_ids: list[str], *, require_trash: bool = True) -> dict:
         messages = list(self.indexed_messages(email).values())
         if not messages:
             raise NeedsReconnect("Look up Trash before permanently deleting mail.")
-        return preview_permanent_delete(messages, message_ids)
+        return preview_permanent_delete(messages, message_ids, require_trash=require_trash)
 
-    def permanent_delete(self, email: str, message_ids: list[str], *, confirmed: bool) -> dict:
+    def permanent_delete(self, email: str, message_ids: list[str], *, confirmed: bool, require_trash: bool = True) -> dict:
         if not confirmed:
             raise ConfirmationRequired("Trash stays as it is until you choose Yes to permanently delete.")
         account = self._require_account(email)
@@ -685,7 +809,11 @@ class Controller:
         if not indexed:
             raise NeedsReconnect("Look up Trash before permanently deleting mail.")
         selected = []
+        seen: set[str] = set()
         for message_id in message_ids:
+            if message_id in seen:
+                continue
+            seen.add(message_id)
             item = indexed.get(message_id)
             if item is None:
                 raise IsolationError("One or more messages are not in this account's list.")
@@ -694,13 +822,34 @@ class Controller:
         if not has_permanent_delete(payload.get("scopes")):
             raise NeedsReconnect(PERMANENT_DELETE_REQUIRED)
         api = self._api(account.email)
-        result = execute_permanent_delete(api.delete_message, messages=selected, confirmed=True)
+        already_gone: list[str] = []
+        fresh: list[dict] = []
+        for item in selected:
+            current = dict(item)
+            if hasattr(api, "message_labels"):
+                try:
+                    live = api.message_labels(str(item["id"]))
+                except MessageGone:
+                    already_gone.append(str(item["id"]))
+                    continue
+                if require_trash and "TRASH" not in (live.get("label_ids") or []):
+                    raise IsolationError("Only messages already in Trash can be permanently deleted.")
+                current["id"] = live["id"]
+                current["label_ids"] = list(live["label_ids"])
+                if "TRASH" in (live.get("label_ids") or []):
+                    current["primary_category"] = "trash"
+            fresh.append(current)
+        result = execute_permanent_delete(api.delete_message, messages=fresh, confirmed=True, require_trash=require_trash)
+        gone = already_gone + list(result.already_gone)
+        where = "from Trash" if require_trash else "without moving them to Trash"
         self.activity.write(
             "permanently_deleted",
-            f"Permanently deleted {len(result.deleted)} message(s) from Trash.",
+            f"Permanently deleted {len(result.deleted)} message(s) {where}. {len(gone)} were already gone.",
             account=account.email,
         )
-        return result.to_dict()
+        payload = result.to_dict()
+        payload["already_gone"] = gone
+        return payload
 
     def archive_local(self, email: str, items: list[dict], *, confirmed: bool) -> dict:
         if not confirmed:

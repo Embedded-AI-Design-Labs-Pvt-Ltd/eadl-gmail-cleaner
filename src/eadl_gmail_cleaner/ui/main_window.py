@@ -87,11 +87,18 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(self.stack)
         self.pages: dict[str, QWidget] = {}
         self._build_welcome()
+        self._build_identity()
         self._build_connect()
         self._build_shell()
         self._route()
 
     def _route(self) -> None:
+        if not self.controller.privacy_accepted():
+            self.stack.setCurrentWidget(self.pages["welcome"])
+            return
+        if self.controller.owner_profile() is None:
+            self.stack.setCurrentWidget(self.pages["identity"])
+            return
         if not self.controller.list_accounts():
             self.stack.setCurrentWidget(self.pages["connect"])
             return
@@ -146,6 +153,49 @@ class MainWindow(QMainWindow):
         self.controller.accept_privacy()
         self._route()
 
+    def _build_identity(self) -> None:
+        page = QWidget()
+        layout = QVBoxLayout(page)
+        layout.setContentsMargins(48, 36, 48, 36)
+        layout.addWidget(self._title("Gmail account details"))
+        layout.addWidget(self._muted(
+            "Enter the date of birth and the mobile number registered with the Gmail account. "
+            "They stay on this computer and open the list of Gmail accounts you connect here, up to 10. "
+            "They are not sent to Google to look up other addresses. "
+            "Each mailbox is added on Google's own sign-in page."
+        ))
+        form = QFormLayout()
+        self.dob_input = QLineEdit()
+        self.dob_input.setPlaceholderText("YYYY-MM-DD")
+        self.mobile_input = QLineEdit()
+        self.mobile_input.setPlaceholderText("Mobile number")
+        self.mobile_input.returnPressed.connect(self._save_identity)
+        form.addRow("Date of birth", self.dob_input)
+        form.addRow("Mobile number", self.mobile_input)
+        layout.addLayout(form)
+        self.identity_error = QLabel("")
+        self.identity_error.setWordWrap(True)
+        self.identity_error.setObjectName("error")
+        layout.addWidget(self.identity_error)
+        button = QPushButton("Show my Gmail accounts")
+        button.setObjectName("primary")
+        button.clicked.connect(self._save_identity)
+        layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
+        layout.addStretch(1)
+        self.pages["identity"] = page
+        self.stack.addWidget(page)
+
+    def _save_identity(self) -> None:
+        try:
+            self.controller.save_owner_profile(self.dob_input.text(), self.mobile_input.text())
+        except ValueError as exc:
+            self.identity_error.setText(str(exc))
+            return
+        self.identity_error.setText("")
+        self.dob_input.clear()
+        self.mobile_input.clear()
+        self._route()
+
     def _build_connect(self) -> None:
         page = QWidget()
         layout = QVBoxLayout(page)
@@ -153,7 +203,8 @@ class MainWindow(QMainWindow):
         layout.addWidget(self._title("Connect Gmail"))
         layout.addWidget(self._muted(
             "Type the Gmail address and continue. Google opens next and asks for the password there. "
-            "EADL does not receive or store that password. Scanning starts as soon as Google returns."
+            "EADL does not receive or store that password. Up to 10 Gmail accounts can be shown. "
+            "Scanning starts as soon as Google returns."
         ))
         self.email_input = QLineEdit()
         self.email_input.setPlaceholderText("name@gmail.com")
@@ -170,13 +221,22 @@ class MainWindow(QMainWindow):
         row.addWidget(self.connect_button)
         back = QPushButton("Back")
         back.setObjectName("secondary")
-        back.clicked.connect(lambda: self.stack.setCurrentWidget(self.pages["shell"] if self.controller.list_accounts() else self.pages["welcome"]))
+        back.clicked.connect(self._leave_connect)
         row.addWidget(back)
         row.addStretch(1)
         layout.addLayout(row)
         layout.addStretch(1)
         self.pages["connect"] = page
         self.stack.addWidget(page)
+
+    def _leave_connect(self) -> None:
+        if self.controller.list_accounts():
+            self.stack.setCurrentWidget(self.pages["shell"])
+            return
+        if self.controller.owner_profile() is not None:
+            self.stack.setCurrentWidget(self.pages["identity"])
+            return
+        self.stack.setCurrentWidget(self.pages["welcome"])
 
     def _start_connect(self) -> None:
         email = self.email_input.text().strip()
@@ -339,6 +399,25 @@ class MainWindow(QMainWindow):
             card, value = self._card(title, "—")
             self.dash_cards[key] = value
             self.dash_grid.addWidget(card, index // 3, index % 3)
+        layout.addWidget(self._title("Gmail accounts"))
+        self.roster_status = QLabel("Up to 10 Gmail accounts connected on this computer.")
+        self.roster_status.setWordWrap(True)
+        layout.addWidget(self.roster_status)
+        self.gmail_table = self._table(["Email", "Messages", "Size"])
+        self.gmail_table.setMaximumHeight(280)
+        layout.addWidget(self.gmail_table)
+        roster_row = QHBoxLayout()
+        for label, slot, primary in (
+            ("Scan account sizes", self._scan_roster, False),
+            ("Use selected Gmail", self._use_selected_gmail, True),
+            ("Deeper scan selected", self._open_deeper_scan, False),
+            ("Add Gmail account", self._add_account, False),
+        ):
+            button = QPushButton(label)
+            button.setObjectName("primary" if primary else "secondary")
+            button.clicked.connect(slot)
+            roster_row.addWidget(button)
+        layout.addLayout(roster_row)
         self.auto_note = QLabel(
             "One click moves spam, promotions, social, and forums mail to Trash, "
             "keeps a copy on this computer and in the demo cloud, and applies an EADL space offer linked to your Google plan. "
@@ -355,7 +434,7 @@ class MainWindow(QMainWindow):
         free.clicked.connect(self._free_gmail_space)
         layout.addWidget(free, alignment=Qt.AlignmentFlag.AlignLeft)
         layout.addStretch(1)
-        return page
+        return self._scroll(page)
 
     def _refresh_dashboard(self) -> None:
         data = self.controller.dashboard()
@@ -372,6 +451,66 @@ class MainWindow(QMainWindow):
         self.dash_cards["cloud"].setText(str(cloud))
         self.dash_cards["gmail"].setText(self._gmail_storage_text(data))
         self.dash_cards["plan"].setText(str(data["subscription"])[:180])
+        self._paint_roster(self._roster_or_empty())
+
+    def _roster_or_empty(self) -> dict:
+        try:
+            return self.controller.account_roster()
+        except Exception as exc:
+            return {"accounts": [], "limit": 10, "shown": 0, "error": str(exc)}
+
+    def _paint_roster(self, data: dict) -> None:
+        if not hasattr(self, "gmail_table"):
+            return
+        if data.get("error"):
+            self.roster_status.setText(data["error"])
+        else:
+            self.roster_status.setText(
+                f"Showing {data['shown']} of {data['limit']} Gmail accounts connected on this computer. "
+                "Select one to scan and clean it the same way as the rest of the app."
+            )
+        rows = []
+        for item in data.get("accounts") or []:
+            messages = "—" if item.get("messages") is None else f"{int(item['messages']):,}"
+            size = "Not measured" if item.get("size_bytes") is None else format_bytes(item["size_bytes"])
+            rows.append([item["email"], messages, size])
+        self._fill(self.gmail_table, rows)
+
+    def _selected_gmail(self) -> str | None:
+        if not hasattr(self, "gmail_table"):
+            return None
+        row = self.gmail_table.currentRow()
+        if row < 0:
+            return None
+        item = self.gmail_table.item(row, 0)
+        return item.text() if item else None
+
+    def _scan_roster(self) -> None:
+        self.roster_status.setText("Reading message counts for the connected Gmail accounts…")
+        self._roster_worker = _Worker(lambda: self.controller.account_roster(measure=True))
+        self._roster_worker.ok.connect(self._paint_roster)
+        self._roster_worker.err.connect(lambda message: self.roster_status.setText(message))
+        self._roster_worker.start()
+
+    def _use_selected_gmail(self) -> None:
+        email = self._selected_gmail()
+        if not email:
+            self.roster_status.setText("Select a Gmail account in the list.")
+            return
+        self.controller.switch_account(email)
+        self._refresh_dashboard()
+        self.roster_status.setText(f"{email} is the active Gmail account. Continue with Scanner, Cleanup, or One click.")
+
+    def _open_deeper_scan(self) -> None:
+        email = self._selected_gmail()
+        if not email:
+            self.roster_status.setText("Select a Gmail account, then open the deeper scan.")
+            return
+        self.controller.switch_account(email)
+        self._defer_scan = True
+        self._show_feature("scanner")
+        self._defer_scan = False
+        self._run_deeper(continue_scan=False)
 
     def _gmail_storage_text(self, data: dict) -> str:
         used = data.get("gmail_used_bytes")
@@ -533,7 +672,30 @@ class MainWindow(QMainWindow):
         button.setObjectName("primary")
         button.clicked.connect(self._run_scan)
         layout.addWidget(button, alignment=Qt.AlignmentFlag.AlignLeft)
-        return page
+        layout.addWidget(self._muted(
+            "Deeper scan lists message ids and sizes for the active Gmail account, one page at a time. "
+            "Select rows, then open them in Cleanup."
+        ))
+        self.deeper_status = QLabel("Deeper scan has not been started.")
+        self.deeper_status.setWordWrap(True)
+        layout.addWidget(self.deeper_status)
+        self.deeper_table = self._table(["", "Subject", "Size", "Id"])
+        layout.addWidget(self.deeper_table)
+        deeper_row = QHBoxLayout()
+        start = QPushButton("Deeper scan")
+        start.setObjectName("primary")
+        start.clicked.connect(lambda: self._run_deeper(continue_scan=False))
+        more = QPushButton("More message ids")
+        more.setObjectName("secondary")
+        more.clicked.connect(lambda: self._run_deeper(continue_scan=True))
+        clean = QPushButton("Clean selected")
+        clean.setObjectName("secondary")
+        clean.clicked.connect(self._clean_deeper)
+        deeper_row.addWidget(start)
+        deeper_row.addWidget(more)
+        deeper_row.addWidget(clean)
+        layout.addLayout(deeper_row)
+        return self._scroll(page)
 
     def _refresh_scanner(self) -> None:
         if self._scan_running:
@@ -556,7 +718,7 @@ class MainWindow(QMainWindow):
             )
             self._paint_scan(data)
             return
-        if not self._scan_running:
+        if not self._scan_running and not getattr(self, "_defer_scan", False):
             self._run_scan()
 
     def _paint_scan(self, data: dict) -> None:
@@ -606,9 +768,52 @@ class MainWindow(QMainWindow):
         self._worker.err.connect(failed)
         self._worker.start()
 
+    def _run_deeper(self, *, continue_scan: bool) -> None:
+        active = self.controller.active_account()
+        if not active:
+            self.deeper_status.setText("Connect a Gmail account before the deeper scan.")
+            return
+        self.deeper_status.setText(f"Reading message ids and sizes for {active['email']}…")
+        self._deeper_worker = _Worker(lambda: self.controller.deeper_scan(continue_scan=continue_scan))
+        self._deeper_worker.ok.connect(lambda result: self._paint_deeper(result, append=continue_scan))
+        self._deeper_worker.err.connect(lambda message: self.deeper_status.setText(message))
+        self._deeper_worker.start()
+
+    def _paint_deeper(self, result: dict, *, append: bool) -> None:
+        incoming = [
+            ["", item.get("subject") or "", format_bytes(item.get("size_bytes") or 0), item["id"]]
+            for item in result.get("messages") or []
+        ]
+        if append and self.deeper_table.rowCount():
+            existing = []
+            for row in range(self.deeper_table.rowCount()):
+                subject = self.deeper_table.item(row, 1)
+                size = self.deeper_table.item(row, 2)
+                message_id = self.deeper_table.item(row, 3)
+                existing.append(["", subject.text() if subject else "", size.text() if size else "", message_id.text() if message_id else ""])
+            incoming = existing + incoming
+        self._fill(self.deeper_table, incoming, check_column=0)
+        mailbox = result.get("mailbox_messages")
+        total = f"{int(mailbox):,} messages in this mailbox. " if mailbox is not None else ""
+        more = "More ids are available." if result.get("more") else "This is the last page in this pass."
+        self.deeper_status.setText(f"{total}Showing {self.deeper_table.rowCount()} message id(s) and sizes. {more}")
+
+    def _clean_deeper(self) -> None:
+        ids = self._checked_ids(self.deeper_table, 3)
+        if not ids:
+            self.deeper_status.setText("Select one or more message ids, then clean them.")
+            return
+        self._load_cleanup(ids)
+
     def _page_large(self) -> QWidget:
         page, layout = self._feature("Large emails")
-        layout.addWidget(self._muted("Nothing here is cleaned automatically. Select messages, then review them on the Cleanup screen."))
+        layout.addWidget(self._muted(
+            "1. Select the large emails, or choose Select all.\n"
+            "2. Move selected to Trash. Then open Cleanup, choose Trash, and choose Permanently delete selected. "
+            "Until that second step, Gmail can still restore Trash for about 30 days.\n"
+            "3. Or choose Delete selected without Trash. That asks Yes or No. "
+            "Yes removes the selected large emails immediately. They do not go to Trash and cannot be restored."
+        ))
         self.large_status = QLabel("Large emails have not been loaded.")
         self.large_status.setWordWrap(True)
         self._large_rows = None
@@ -626,12 +831,19 @@ class MainWindow(QMainWindow):
         exclude = QPushButton("Exclude selected")
         exclude.setObjectName("secondary")
         exclude.clicked.connect(self._exclude_large)
-        review = QPushButton("Review selected for Trash")
-        review.setObjectName("primary")
-        review.clicked.connect(lambda: self._load_cleanup(self._checked_ids(self.large_table, 5)))
-        for button in (select, clear, exclude, review):
+        for button in (select, clear, exclude):
             row.addWidget(button)
         layout.addLayout(row)
+        actions = QHBoxLayout()
+        trash = QPushButton("Move selected to Trash")
+        trash.setObjectName("primary")
+        trash.clicked.connect(self._move_large_to_trash)
+        wipe = QPushButton("Delete selected without Trash")
+        wipe.setObjectName("secondary")
+        wipe.clicked.connect(self._delete_large_without_trash)
+        actions.addWidget(trash)
+        actions.addWidget(wipe)
+        layout.addLayout(actions)
         return page
 
     def _refresh_large(self) -> None:
@@ -676,7 +888,96 @@ class MainWindow(QMainWindow):
         ids = self._checked_ids(self.large_table, 5)
         if active and ids:
             self.controller.exclude_messages(active["email"], ids)
+            self._large_rows = None
             self._refresh_large()
+
+    def _selected_large_ids(self) -> tuple[dict | None, list[str]]:
+        active = self.controller.active_account()
+        ids = self._checked_ids(self.large_table, 5)
+        if not active or not ids:
+            self.large_status.setText("Select one or more large emails first. Select all checks every row.")
+            return None, []
+        return active, ids
+
+    def _move_large_to_trash(self) -> None:
+        active, ids = self._selected_large_ids()
+        if not active:
+            return
+        try:
+            preview = self.controller.cleanup_preview(active["email"], ids)
+        except Exception as exc:
+            QMessageBox.warning(self, "Move to Trash", str(exc))
+            return
+        answer = QMessageBox.question(
+            self,
+            "Move large emails to Trash",
+            f"Move {preview['count']} large email(s) ({format_bytes(preview['bytes'])}) to Gmail Trash?\n\n"
+            "This does not permanently delete them. Next, open Cleanup, choose Trash, and choose Permanently delete selected.",
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        try:
+            result = self.controller.cleanup(active["email"], ids, confirmed=True)
+        except Exception as exc:
+            QMessageBox.warning(self, "Move to Trash", str(exc))
+            return
+        QMessageBox.information(
+            self,
+            "Move to Trash",
+            f"Moved {len(result['trashed'])} large email(s) to Trash. "
+            "Open Cleanup, choose Trash, then choose Permanently delete selected.",
+        )
+        self._large_rows = None
+        self._refresh_large()
+
+    def _delete_large_without_trash(self) -> None:
+        active, ids = self._selected_large_ids()
+        if not active:
+            return
+        try:
+            preview = self.controller.permanent_delete_preview(active["email"], ids, require_trash=False)
+        except Exception as exc:
+            QMessageBox.warning(self, "Delete without Trash", str(exc))
+            return
+        answer = QMessageBox.question(
+            self,
+            "Delete without Trash",
+            f"Permanently delete {preview['count']} large email(s) ({format_bytes(preview['bytes'])}) without moving them to Trash?\n\n"
+            "Yes removes them forever. Gmail will not keep them for 30 days, and this app cannot restore them.\n"
+            "No leaves them where they are.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        email = active["email"]
+
+        def job() -> dict:
+            try:
+                return self.controller.permanent_delete(email, ids, confirmed=True, require_trash=False)
+            except NeedsReconnect:
+                self.controller.connect_google(email, purpose="permanent_delete")
+                return self.controller.permanent_delete(email, ids, confirmed=True, require_trash=False)
+
+        def finished(result: dict) -> None:
+            deleted = result.get("deleted") or []
+            gone = result.get("already_gone") or []
+            lines = []
+            if deleted:
+                lines.append(f"Permanently deleted {len(deleted)} large email(s) without Trash.")
+            if gone:
+                lines.append(f"{len(gone)} were already gone from Gmail.")
+            if not lines:
+                lines.append("No large emails were permanently deleted.")
+            QMessageBox.information(self, "Delete without Trash", " ".join(lines))
+            self._large_rows = None
+            self._refresh_large()
+
+        self.large_status.setText("Permanently deleting the selected large emails…")
+        self._large_delete_worker = _Worker(job)
+        self._large_delete_worker.ok.connect(finished)
+        self._large_delete_worker.err.connect(lambda message: QMessageBox.warning(self, "Delete without Trash", message))
+        self._large_delete_worker.start()
 
     def _page_attachments(self) -> QWidget:
         page, layout = self._feature("Large attachments")
@@ -918,11 +1219,16 @@ class MainWindow(QMainWindow):
                 return self.controller.permanent_delete(email, ids, confirmed=True)
 
         def finished(result: dict) -> None:
-            QMessageBox.information(
-                self,
-                "Permanent delete",
-                f"Permanently deleted {len(result.get('deleted') or [])} message(s). They are gone from Trash.",
-            )
+            deleted = result.get("deleted") or []
+            gone = result.get("already_gone") or []
+            lines = []
+            if deleted:
+                lines.append(f"Permanently deleted {len(deleted)} message(s). They are gone from Trash.")
+            if gone:
+                lines.append(f"{len(gone)} message(s) were already gone from Gmail.")
+            if not lines:
+                lines.append("No messages were permanently deleted.")
+            QMessageBox.information(self, "Permanent delete", " ".join(lines))
             self._load_category("trash")
 
         self.cleanup_summary.setText("Permanently deleting the selected Trash messages…")
@@ -1269,6 +1575,13 @@ class MainWindow(QMainWindow):
             retention_days=self.retention_days.value(),
         )
         QMessageBox.information(self, "Settings", "Settings saved on this device.")
+
+    def _scroll(self, page: QWidget) -> QScrollArea:
+        scroller = QScrollArea()
+        scroller.setWidgetResizable(True)
+        scroller.setFrameShape(QFrame.Shape.NoFrame)
+        scroller.setWidget(page)
+        return scroller
 
     def _feature(self, title: str) -> tuple[QWidget, QVBoxLayout]:
         page = QWidget()

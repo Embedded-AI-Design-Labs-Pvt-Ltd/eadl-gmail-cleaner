@@ -1,4 +1,4 @@
-# Release checklist — desktop version 2.0.0
+# Release checklist — desktop version 2.1.0
 
 Use this before a public installer. Checking a box in this file does not mean the step has been done.
 
@@ -28,7 +28,7 @@ Use this before a public installer. Checking a box in this file does not mean th
 - [ ] Windows build is Authenticode-signed and the Inno Setup installer includes an uninstaller
 - [ ] macOS build is signed and notarized for both Intel and Apple Silicon, or shipped as separate slices
 - [ ] Linux build is an AppImage or DEB with a desktop entry
-- [ ] Version 2.0.0 is visible in the window title
+- [ ] Version 2.1.0 is visible in the window title
 - [ ] Update packages are signed. The app does not yet download updates by itself; publish that mechanism with the signed feed before telling customers updates are automatic
 - [ ] License and privacy notice are included next to the installer
 

@@ -1,6 +1,6 @@
 # EADL AI Gmail Cleaner
 
-Free desktop app from [Embedded AI Design Labs Pvt Ltd](https://www.embedailabs.com). Download it, install it, enter your Gmail address, and scan. Then keep a compressed copy on this computer, copy that file into the free demo cloud, or move suggested mail to Gmail Trash.
+Free desktop app from [Embedded AI Design Labs Pvt Ltd](https://www.embedailabs.com). Download it, install it, enter the date of birth and mobile number registered with the Gmail account, then sign in on Google's page. The dashboard lists up to 10 Gmail accounts connected on this computer. Select one, scan it, and clean it. Then keep a compressed copy on this computer, copy that file into the free demo cloud, or move suggested mail to Gmail Trash.
 
 There is no charge for the app, the scan, the local archive, or the demo cloud trial. Google asks for the password on Google's own page. This app never asks for it and never stores it.
 
@@ -8,16 +8,22 @@ There is no charge for the app, the scan, the local archive, or the demo cloud t
 
 1. On this page, choose **Code**, then **Download ZIP**, and unzip the folder.
 2. Double-click `setup.bat`. Wait until the window says the installer is ready.
-3. Open `dist\EADL-Gmail-Cleaner-2.0.0-Setup.exe`.
+3. Open `dist\EADL-Gmail-Cleaner-2.1.0-Setup.exe`.
 4. Finish the installer and leave **Open EADL AI Gmail Cleaner** checked.
 5. The next time, open **EADL Gmail Cleaner** from the desktop or the Start menu.
+6. Enter the date of birth and the mobile number registered with the Gmail account, then choose **Show my Gmail accounts**.
+7. Choose **Add Gmail account**, enter that Gmail address, and sign in on Google's page. Repeat for each mailbox, up to 10.
+8. On the dashboard, select one of those accounts. **Use selected Gmail** continues the usual scan and cleanup. **Deeper scan selected** lists message ids and sizes so you can choose what to clean.
+
+The date of birth and mobile number stay on this computer. Google does not offer a lookup of every Gmail address from those details. The list shows the Gmail accounts you have signed in here.
 
 ## What you can do in a few minutes
 
 1. Open **EADL Gmail Cleaner**.
-2. Enter your Gmail address and choose **Continue with Google**.
-3. Scan the mailbox. Category counts and sizes appear without downloading every message.
-4. Check three choices:
+2. Enter the date of birth and the mobile number registered with the Gmail account.
+3. Enter a Gmail address and choose **Continue with Google**. The dashboard can show up to 10 accounts.
+4. Select one account. Scan it, or run a deeper scan of message ids and sizes, then clean the rows you select. Category counts and sizes appear without downloading every message.
+5. Check three choices:
    - **Local move** — save a large attachment as a compressed file on this computer. Gmail is not changed.
    - **Cloud move** — copy that file into the demo cloud. The trial is 0.00 USD for 1 GB and stays on this computer. No card is charged.
    - **Trash** — move suggested spam, promotions, social, and forums mail to Gmail Trash.
@@ -29,6 +35,8 @@ Starred, important, primary, purchases, and updates stay where they are.
 Mail moved to Trash is not wiped immediately. Gmail keeps Trash for about 30 days, and you can put those messages back from Gmail during that time.
 
 To remove mail that is already in Trash, open Cleanup, choose Trash, select the messages, and choose **Permanently delete selected**. The app asks Yes or No. Yes deletes those messages forever. No leaves them in Trash. One click and Move to Trash do not do this.
+
+Large emails have their own steps. Select the rows, or choose **Select all**. **Move selected to Trash**, then permanently delete them from Cleanup → Trash. Or choose **Delete selected without Trash**. That also asks Yes or No. Yes removes those large emails immediately, without Trash.
 
 The compressed copy is separate from Trash. It stays on this computer until you remove the file, so you can restore it days or months later. The demo cloud copy is the same kind of compressed file, kept for the trial on this computer.
 
@@ -62,7 +70,7 @@ The same file copied into the free demo cloud.
 
 After the ZIP is unzipped, `setup.bat` is the first step. When it finishes, run the installer it built:
 
-`dist\EADL-Gmail-Cleaner-2.0.0-Setup.exe`
+`dist\EADL-Gmail-Cleaner-2.1.0-Setup.exe`
 
 Leave **Open EADL AI Gmail Cleaner** checked on the last page. The desktop and Start menu shortcut is **EADL Gmail Cleaner**.
 

@@ -6,6 +6,7 @@ and is limited to messages the caller has already confirmed are in Trash.
 
 from __future__ import annotations
 
+from eadl_gmail_cleaner.errors import MessageGone
 from eadl_gmail_cleaner.gmail.retry import RetryableError, with_retry
 
 
@@ -112,14 +113,32 @@ class GoogleGmailService:
 
         return with_retry(call, sleep=self._sleep)
 
+    def message_labels(self, message_id: str) -> dict:
+        """Read the current id and labels. A 404 means Gmail has already removed the message."""
+
+        def call():
+            try:
+                raw = (
+                    self._gmail.users()
+                    .messages()
+                    .get(userId="me", id=message_id, format="minimal")
+                    .execute()
+                )
+            except Exception as exc:
+                raise self._missing_or_translate(exc) from exc
+            return {"id": str(raw.get("id") or message_id), "label_ids": list(raw.get("labelIds") or [])}
+
+        return with_retry(call, sleep=self._sleep)
+
     def delete_message(self, message_id: str) -> dict:
         """Permanently delete one message. The caller must already know it is in Trash."""
 
         def call():
             try:
-                return self._gmail.users().messages().delete(userId="me", id=message_id).execute()
+                result = self._gmail.users().messages().delete(userId="me", id=message_id).execute()
             except Exception as exc:
-                raise self._translate(exc) from exc
+                raise self._missing_or_translate(exc) from exc
+            return result if isinstance(result, dict) else {}
 
         return with_retry(call, sleep=self._sleep)
 
@@ -190,6 +209,13 @@ class GoogleGmailService:
                 raise self._translate(exc) from exc
 
         return with_retry(call, sleep=self._sleep)
+
+    @staticmethod
+    def _missing_or_translate(exc: Exception) -> Exception:
+        status = getattr(getattr(exc, "resp", None), "status", None)
+        if status == 404:
+            return MessageGone("That message is already gone from Gmail.")
+        return GoogleGmailService._translate(exc)
 
     @staticmethod
     def _translate(exc: Exception) -> Exception:

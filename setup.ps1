@@ -1,5 +1,5 @@
 # One command for this machine: Python, libraries, Inno Setup, and the installer.
-# End users run dist\EADL-Gmail-Cleaner-2.0.0-Setup.exe and do not run this script.
+# End users run dist\EADL-Gmail-Cleaner-2.1.0-Setup.exe and do not run this script.
 $ErrorActionPreference = "Stop"
 $Root = Split-Path -Parent $MyInvocation.MyCommand.Path
 Set-Location $Root
@@ -45,4 +45,4 @@ if (-not (Test-Path $Iscc)) {
 & $Python (Join-Path $Root "packaging\make_icon.py")
 & $Python -m PyInstaller --noconfirm (Join-Path $Root "packaging\eadl_gmail_cleaner.spec")
 & $Iscc "/O$Root\dist" (Join-Path $Root "packaging\eadl_gmail_cleaner.iss")
-Write-Host "Installer ready: $Root\dist\EADL-Gmail-Cleaner-2.0.0-Setup.exe"
+Write-Host "Installer ready: $Root\dist\EADL-Gmail-Cleaner-2.1.0-Setup.exe"

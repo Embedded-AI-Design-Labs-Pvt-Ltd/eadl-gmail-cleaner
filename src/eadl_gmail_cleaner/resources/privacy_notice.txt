@@ -1,10 +1,10 @@
 EADL AI Gmail Cleaner — Privacy notice
 Embedded AI Design Labs Pvt Ltd
 https://www.embedailabs.com
-Version 2.0.0
+Version 2.1.0
 
 What you type
-You enter the Gmail address that Google should show on its own sign-in page. EADL uses that address only as a login hint. EADL does not ask for, see, transmit, or store your Gmail password.
+You enter the date of birth and the mobile number registered with the Gmail account. Those details stay on this computer. They are not sent to Google to search for Gmail addresses. You then enter the Gmail address that Google should show on its own sign-in page. EADL uses that address only as a login hint. EADL does not ask for, see, transmit, or store your Gmail password.
 
 Google sign-in
 Authentication happens on Google's website. EADL receives an authorization code after you consent, then exchanges that code through the EADL API. The desktop application stores the resulting refresh token in the operating system credential store (Windows Credential Manager, macOS Keychain, or Linux Secret Service). Tokens are not written to a plaintext file.
@@ -25,10 +25,10 @@ Where cloud data lives
 Cloud copies are stored in EADL's private cloud storage, not in your Google Drive and not in your Google One quota. Uploading a copy does not increase your Google account storage allowance. Gmail and Google Photos breakdowns are shown as unavailable when Google's API does not provide them.
 
 Cleanup
-Approved cleanup moves messages to Gmail Trash. You will see a confirmation summary and must choose Yes before anything is moved. Permanently delete is separate. It only applies to messages already in Trash, and it asks Yes or No. Yes deletes those messages forever. No leaves them in Trash.
+Approved cleanup moves messages to Gmail Trash. You will see a confirmation summary and must choose Yes before anything is moved. Permanently delete from Cleanup applies to messages already in Trash, and it asks Yes or No. On Large emails, Delete selected without Trash also asks Yes or No. Yes deletes the selected large emails immediately, without Trash. No leaves them where they are.
 
 Accounts
-Up to 10 Gmail accounts can be connected. Each account has its own token, scan, and archive. One account cannot open another's archives.
+Up to 10 Gmail accounts can be connected and shown on the dashboard. Each account is added by Google sign-in. Each account has its own token, scan, and archive. One account cannot open another's archives. The date of birth and mobile number are not a way to discover Gmail addresses you have not signed in.
 
 Billing
 Paid cloud storage is optional. Scanning, local cleanup, and local archive work on the free plan. A price is shown only after an administrator publishes current infrastructure costs. You are charged only after you accept the amount, billing period, capacity, and renewal terms. If a payment fails or a subscription ends, existing cloud archives are kept for the published retention period and new uploads stop. EADL does not silently delete archives.

@@ -15,3 +15,5 @@ service-account.json
 .DS_Store
 packaging/output/
 *.log
+owner.json
+roster_cache.json

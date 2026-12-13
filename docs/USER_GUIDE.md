@@ -1,4 +1,4 @@
-# User guide — EADL AI Gmail Cleaner 2.0
+# User guide — EADL AI Gmail Cleaner 2.1
 
 ## Install and open
 
@@ -6,19 +6,29 @@ Use the installer published by Embedded AI Design Labs. You do not install Pytho
 
 ## First launch
 
-1. Enter the Gmail address.
-2. Continue. Google's page opens for the password. The password is typed there, not in EADL.
-3. After Google returns, the mailbox scan starts on its own and the dashboard opens.
+1. Accept the privacy notice.
+2. Enter the date of birth and the mobile number registered with the Gmail account. These stay on this computer. They are not used to search Google for other Gmail addresses.
+3. Enter the Gmail address.
+4. Continue. Google's page opens for the password. The password is typed there, not in EADL.
+5. After Google returns, the mailbox scan starts on its own and the dashboard opens. Add more accounts the same way, up to 10. Select one on the dashboard to keep using scan and cleanup.
 
 If the publisher sign-in configuration is missing, the app explains that an EADL administrator must finish setup. It does not ask you for a password or a credentials file.
 
 ## Accounts
 
+The dashboard lists up to 10 connected Gmail accounts. Scan account sizes reads each mailbox's message count. Use selected Gmail makes that account the one the rest of the app uses. Deeper scan selected opens message ids and sizes for that account.
+
 The Accounts screen can add, switch, reconnect, or remove an account. The limit is 10. Removing an account deletes its saved sign-in token from this device. It does not delete the Gmail mailbox.
 
 ## Scan
 
-Scanner reads message metadata and groups each message into one category: Trash, Spam, Purchases, Forums, Social, Updates, Promotions, or Primary. Age, unread state, size, and duplicates are shown as separate filters because one message can match more than one of those. The savings figure counts spam, promotions, social, and forums messages that are not starred and not marked important. Large mail is not cleaned just because it is large.
+Scanner reads message metadata and groups each message into one category: Trash, Spam, Purchases, Forums, Social, Updates, Promotions, or Primary. Deeper scan lists message ids and sizes one page at a time. Select rows and choose Clean selected to review them before anything moves to Trash. Age, unread state, size, and duplicates are shown as separate filters because one message can match more than one of those. The savings figure counts spam, promotions, social, and forums messages that are not starred and not marked important. Large mail is not cleaned just because it is large.
+
+On Large emails:
+
+1. Select the rows, or choose Select all.
+2. Move selected to Trash. Then open Cleanup, choose Trash, and choose Permanently delete selected.
+3. Or choose Delete selected without Trash. That asks Yes or No. Yes removes those large emails immediately. They do not go to Trash.
 
 ## Review and cleanup
 

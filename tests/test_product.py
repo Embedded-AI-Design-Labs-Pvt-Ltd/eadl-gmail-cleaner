@@ -24,6 +24,7 @@ from eadl_gmail_cleaner.errors import (
     ArchiveNotVerified,
     ConfirmationRequired,
     IsolationError,
+    MessageGone,
     NeedsReconnect,
     PricingUnavailable,
 )
@@ -201,6 +202,67 @@ def test_account_limit_and_isolation(tmp_path: Path) -> None:
     assert "refresh_token" not in blob
 
 
+def test_owner_details_stay_local_and_roster_is_capped(tmp_path: Path) -> None:
+    class Api:
+        def get_profile(self):
+            return {"messagesTotal": 12, "emailAddress": "ignored@gmail.com"}
+
+        def list_messages(self, query, token, max_results):
+            if token:
+                return {"messages": [{"id": "m2"}]}
+            return {"messages": [{"id": "m1"}], "nextPageToken": "page-2"}
+
+        def get_messages(self, message_ids, message_format="metadata", metadata_headers=None):
+            return [_raw(item, ["INBOX"]) for item in message_ids]
+
+    controller = _controller(tmp_path, Api())
+    with pytest.raises(ConfirmationRequired, match="date of birth"):
+        controller.account_roster()
+    with pytest.raises(ValueError, match="YYYY-MM-DD"):
+        controller.save_owner_profile("15/01/1990", "+919876543210")
+    with pytest.raises(ValueError, match="mobile"):
+        controller.save_owner_profile("1990-01-15", "123")
+    saved = controller.save_owner_profile("1990-01-15", "+91 98765 43210")
+    assert saved["date_of_birth"] == "1990-01-15"
+    assert "mobile" not in saved
+    stored = (tmp_path / "data" / "owner.json").read_text(encoding="utf-8")
+    activity = (tmp_path / "data" / "activity.jsonl").read_text(encoding="utf-8")
+    assert "9876543210" in stored
+    assert "9876543210" not in activity
+    assert "1990-01-15" not in activity
+    future = int(NOW.timestamp()) + 3600
+    for index in range(2):
+        email = f"user{index}@gmail.com"
+        controller.accounts.add(email)
+        controller.tokens.save(
+            email,
+            {
+                "access_token": "token",
+                "refresh_token": "refresh",
+                "expires_at": future,
+                "email": email,
+                "scopes": [],
+                "session_token": "",
+            },
+        )
+    quiet = controller.account_roster()
+    assert quiet["limit"] == MAX_ACCOUNTS
+    assert quiet["shown"] == 2
+    assert quiet["accounts"][0]["messages"] is None
+    measured = controller.account_roster(measure=True)
+    assert measured["shown"] == 2
+    assert measured["accounts"][0]["messages"] == 12
+    assert measured["shown"] <= 10
+    first = controller.deeper_scan("user0@gmail.com")
+    assert first["messages"][0]["id"] == "m1"
+    assert first["messages"][0]["size_bytes"] == 100
+    assert first["more"] is True
+    assert "m1" in controller.indexed_messages("user0@gmail.com")
+    second = controller.deeper_scan("user0@gmail.com", continue_scan=True)
+    assert second["messages"][0]["id"] == "m2"
+    assert second["more"] is False
+
+
 def test_default_scopes_are_least_privilege() -> None:
     scopes = scopes_for("connect")
     assert scopes == list(DEFAULT_SCOPES)
@@ -362,6 +424,23 @@ def test_permanent_delete_is_only_for_trash_and_requires_yes() -> None:
     assert result.deleted == ["t1"]
     assert deleted == ["t1"]
 
+    def delete_or_missing(message_id: str) -> None:
+        if message_id == "gone":
+            raise MessageGone("That message is already gone from Gmail.")
+        deleted.append(message_id)
+
+    mixed = execute_permanent_delete(
+        delete_or_missing,
+        messages=[trash, {"id": "gone", "primary_category": "trash", "label_ids": ["TRASH"]}],
+        confirmed=True,
+    )
+    assert mixed.deleted == ["t1"]
+    assert mixed.already_gone == ["gone"]
+    with pytest.raises(IsolationError):
+        execute_permanent_delete(deleted.append, messages=[inbox], confirmed=True, require_trash=True)
+    direct = execute_permanent_delete(deleted.append, messages=[inbox], confirmed=True, require_trash=False)
+    assert direct.deleted == ["in1"]
+
 
 def test_controller_permanent_delete_checks_scope_and_trash(tmp_path: Path) -> None:
     class Api:
@@ -404,6 +483,88 @@ def test_controller_permanent_delete_checks_scope_and_trash(tmp_path: Path) -> N
     assert result["deleted"] == ["trash-1"]
     assert result["permanent_delete"] is True
     assert api.deleted == ["trash-1"]
+
+
+def test_permanent_delete_continues_when_gmail_returns_404(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.deleted: list[str] = []
+
+        def message_labels(self, message_id):
+            if message_id == "already":
+                raise MessageGone("That message is already gone from Gmail.")
+            return {"id": message_id, "label_ids": ["TRASH"]}
+
+        def delete_message(self, message_id):
+            if message_id == "stale":
+                raise MessageGone("That message is already gone from Gmail.")
+            self.deleted.append(message_id)
+            return {}
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES) + [MAIL_SCOPE],
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    controller._remember_messages(
+        "a@gmail.com",
+        [
+            {"id": "already", "primary_category": "trash", "label_ids": ["TRASH"], "size_bytes": 1, "subject": "Gone"},
+            {"id": "stale", "primary_category": "trash", "label_ids": ["TRASH"], "size_bytes": 1, "subject": "Stale"},
+            {"id": "live", "primary_category": "trash", "label_ids": ["TRASH"], "size_bytes": 1, "subject": "Live"},
+        ],
+    )
+    result = controller.permanent_delete("a@gmail.com", ["already", "stale", "live", "live"], confirmed=True)
+    assert result["deleted"] == ["live"]
+    assert result["already_gone"] == ["already", "stale"]
+    assert api.deleted == ["live"]
+
+
+def test_large_mail_can_be_deleted_without_trash(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.deleted: list[str] = []
+
+        def message_labels(self, message_id):
+            return {"id": message_id, "label_ids": ["INBOX"]}
+
+        def delete_message(self, message_id):
+            self.deleted.append(message_id)
+            return {}
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    controller.tokens.save(
+        "a@gmail.com",
+        {
+            "access_token": "t",
+            "refresh_token": "r",
+            "expires_at": 9999999999,
+            "email": "a@gmail.com",
+            "scopes": list(DEFAULT_SCOPES) + [MAIL_SCOPE],
+            "session_token": "s",
+        },
+    )
+    controller.accounts.add("a@gmail.com")
+    controller._remember_messages(
+        "a@gmail.com",
+        [{"id": "big", "primary_category": "primary", "label_ids": ["INBOX"], "size_bytes": 20, "subject": "Video"}],
+    )
+    with pytest.raises(IsolationError):
+        controller.permanent_delete("a@gmail.com", ["big"], confirmed=True)
+    assert api.deleted == []
+    result = controller.permanent_delete("a@gmail.com", ["big"], confirmed=True, require_trash=False)
+    assert result["deleted"] == ["big"]
+    assert api.deleted == ["big"]
 
 
 def test_storage_figures_stay_unavailable_when_missing() -> None:

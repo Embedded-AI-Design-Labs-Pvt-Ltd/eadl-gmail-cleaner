@@ -21,6 +21,10 @@ class NeedsReconnect(EadlError):
     """The Google grant is missing or expired and must be renewed by the user."""
 
 
+class MessageGone(EadlError):
+    """Gmail has no message with this id. It was already permanently deleted."""
+
+
 class ArchiveNotVerified(EadlError):
     """Trash was blocked because a requested archive is not uploaded and verified."""
 
