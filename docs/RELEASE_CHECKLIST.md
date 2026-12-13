@@ -9,7 +9,7 @@ Use this before a public installer. Checking a box in this file does not mean th
 - [ ] `pytest` passes on the release commit
 - [ ] The first-run screen shows the privacy notice
 - [ ] A real Google consent screen was completed on a test mailbox that is not a customer mailbox
-- [ ] Trash was verified on that test mailbox, and permanent delete was not available in the UI
+- [ ] Trash was verified on that test mailbox. Permanent delete was tried only from Trash, and No left those messages in Trash
 - [ ] An archive checksum mismatch blocks Trash
 - [ ] Removing one of two test accounts leaves the other account's scan in place
 

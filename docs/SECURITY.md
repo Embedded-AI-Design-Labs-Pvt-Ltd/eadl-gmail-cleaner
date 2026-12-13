@@ -8,7 +8,7 @@ Logs and the activity history pass through a redaction filter for access tokens,
 
 ## Mailbox actions
 
-The Gmail adapter implements list, get, trash, untrash, history, and attachment download. It does not call permanent delete. Cleanup requires an explicit Yes and rejects message ids that were not in that account's scan. A requested archive must be checksum-verified before those messages can move to Trash.
+The Gmail adapter implements list, get, trash, untrash, permanent delete, history, and attachment download. Move to Trash requires an explicit Yes and rejects message ids that were not in that account's scan. Permanent delete is a separate Yes or No, and it refuses any message that is not already in Trash. A requested archive must be checksum-verified before those messages can move to Trash.
 
 ## Cloud data
 

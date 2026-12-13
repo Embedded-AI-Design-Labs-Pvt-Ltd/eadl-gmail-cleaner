@@ -22,7 +22,9 @@ Scanner reads message metadata and groups each message into one category: Trash,
 
 ## Review and cleanup
 
-Large emails and attachments start unchecked. Cleanup shows a count and size, then asks you to choose Yes or No. Yes moves the selected messages to Gmail Trash. The app does not permanently delete them. If you asked for an archive first, Trash is blocked until that archive is stored and its checksum matches.
+Large emails and attachments start unchecked. Cleanup shows a count and size, then asks you to choose Yes or No. Yes moves the selected messages to Gmail Trash. If you asked for an archive first, Trash is blocked until that archive is stored and its checksum matches.
+
+Open Trash on the Cleanup page to permanently delete mail that is already in Trash. That button asks Yes or No. Yes deletes the selected Trash messages forever. No leaves them in Trash. Move to Trash does not do this.
 
 ## Archive and restore
 

@@ -21,7 +21,7 @@ from eadl_gmail_cleaner.config.settings import (
 from eadl_gmail_cleaner.errors import ConfirmationRequired, IsolationError, NeedsReconnect
 from eadl_gmail_cleaner.gmail.attachments import attachment_search_query, estimate_cloud_bytes, matching_attachments
 from eadl_gmail_cleaner.gmail.classifier import overview_from_labels
-from eadl_gmail_cleaner.gmail.cleanup import execute_trash, preview_cleanup
+from eadl_gmail_cleaner.gmail.cleanup import execute_permanent_delete, execute_trash, preview_cleanup, preview_permanent_delete
 from eadl_gmail_cleaner.gmail.models import ScanReport
 from eadl_gmail_cleaner.gmail.paging import collect_message_ids
 from eadl_gmail_cleaner.gmail.parse import decode_attachment_data, parse_gmail_message
@@ -35,7 +35,13 @@ from eadl_gmail_cleaner.oauth.flow import (
     refresh_tokens,
 )
 from eadl_gmail_cleaner.oauth.pkce import generate_pkce, generate_state
-from eadl_gmail_cleaner.oauth.scopes import GMAIL_ACCESS_REQUIRED, has_gmail_modify, scopes_for
+from eadl_gmail_cleaner.oauth.scopes import (
+    GMAIL_ACCESS_REQUIRED,
+    PERMANENT_DELETE_REQUIRED,
+    has_gmail_modify,
+    has_permanent_delete,
+    scopes_for,
+)
 from eadl_gmail_cleaner.security.token_store import KeyringTokenStore, MemoryTokenStore
 from eadl_gmail_cleaner.services.activity import ActivityLog
 from eadl_gmail_cleaner.services.cloud_api import CloudApi
@@ -481,12 +487,13 @@ class Controller:
     def fetch_cleanup_messages(self, email: str | None = None, category: str | None = None) -> list[dict]:
         """A short cleanup list from Gmail search. A full mailbox download is not required."""
         account = self._require_account(email)
-        if category:
+        if category and category != "trash":
             saved = self.category_messages(account.email, category)
             if saved:
                 self._remember_messages(account.email, saved)
                 return saved
         queries = {
+            "trash": "in:trash",
             "spam": "in:spam -is:starred -is:important",
             "promotions": "category:promotions -is:starred -is:important -in:trash",
             "social": "category:social -is:starred -is:important -in:trash",
@@ -660,6 +667,37 @@ class Controller:
         self.activity.write(
             "moved_to_trash",
             f"Moved {len(result.trashed)} message(s) to Gmail Trash. Nothing was permanently deleted.",
+            account=account.email,
+        )
+        return result.to_dict()
+
+    def permanent_delete_preview(self, email: str, message_ids: list[str]) -> dict:
+        messages = list(self.indexed_messages(email).values())
+        if not messages:
+            raise NeedsReconnect("Look up Trash before permanently deleting mail.")
+        return preview_permanent_delete(messages, message_ids)
+
+    def permanent_delete(self, email: str, message_ids: list[str], *, confirmed: bool) -> dict:
+        if not confirmed:
+            raise ConfirmationRequired("Trash stays as it is until you choose Yes to permanently delete.")
+        account = self._require_account(email)
+        indexed = self.indexed_messages(account.email)
+        if not indexed:
+            raise NeedsReconnect("Look up Trash before permanently deleting mail.")
+        selected = []
+        for message_id in message_ids:
+            item = indexed.get(message_id)
+            if item is None:
+                raise IsolationError("One or more messages are not in this account's list.")
+            selected.append(item)
+        payload = self._token(account.email)
+        if not has_permanent_delete(payload.get("scopes")):
+            raise NeedsReconnect(PERMANENT_DELETE_REQUIRED)
+        api = self._api(account.email)
+        result = execute_permanent_delete(api.delete_message, messages=selected, confirmed=True)
+        self.activity.write(
+            "permanently_deleted",
+            f"Permanently deleted {len(result.deleted)} message(s) from Trash.",
             account=account.email,
         )
         return result.to_dict()

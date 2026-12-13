@@ -1,7 +1,7 @@
 """Adapter over the official Google API client.
 
-This module exposes trash and read operations only. It does not call
-users.messages.delete, so a cleanup cannot permanently delete mail.
+Cleanup uses users.messages.trash. Permanent delete uses users.messages.delete
+and is limited to messages the caller has already confirmed are in Trash.
 """
 
 from __future__ import annotations
@@ -107,6 +107,17 @@ class GoogleGmailService:
         def call():
             try:
                 return self._gmail.users().messages().trash(userId="me", id=message_id).execute()
+            except Exception as exc:
+                raise self._translate(exc) from exc
+
+        return with_retry(call, sleep=self._sleep)
+
+    def delete_message(self, message_id: str) -> dict:
+        """Permanently delete one message. The caller must already know it is in Trash."""
+
+        def call():
+            try:
+                return self._gmail.users().messages().delete(userId="me", id=message_id).execute()
             except Exception as exc:
                 raise self._translate(exc) from exc
 

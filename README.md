@@ -28,6 +28,8 @@ Starred, important, primary, purchases, and updates stay where they are.
 
 Mail moved to Trash is not wiped immediately. Gmail keeps Trash for about 30 days, and you can put those messages back from Gmail during that time.
 
+To remove mail that is already in Trash, open Cleanup, choose Trash, select the messages, and choose **Permanently delete selected**. The app asks Yes or No. Yes deletes those messages forever. No leaves them in Trash. One click and Move to Trash do not do this.
+
 The compressed copy is separate from Trash. It stays on this computer until you remove the file, so you can restore it days or months later. The demo cloud copy is the same kind of compressed file, kept for the trial on this computer.
 
 ## Snapshots

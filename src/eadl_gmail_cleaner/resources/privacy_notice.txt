@@ -13,7 +13,7 @@ Permissions requested at first sign-in
 - openid and email, so the application knows which Google account you connected
 - gmail.modify, so it can read mail, change labels, and move messages to Trash
 
-The first sign-in does not request permission to permanently delete mail, to read Google Drive files, or to insert restored messages. Storage figures and email restore ask for those extra permissions only if you open those features.
+The first sign-in does not request permission to permanently delete mail, to read Google Drive files, or to insert restored messages. Storage figures and email restore ask for those extra permissions only if you open those features. Permanent delete asks for full Gmail access only when you choose Permanently delete selected.
 
 What is scanned
 The application reads message metadata that Gmail returns: sender, subject, date, labels, sizeEstimate, and attachment names and sizes. It stores that scan on this device, separately for each connected account. Message bodies are not uploaded to EADL during a scan.
@@ -25,7 +25,7 @@ Where cloud data lives
 Cloud copies are stored in EADL's private cloud storage, not in your Google Drive and not in your Google One quota. Uploading a copy does not increase your Google account storage allowance. Gmail and Google Photos breakdowns are shown as unavailable when Google's API does not provide them.
 
 Cleanup
-Approved cleanup moves messages to Gmail Trash. The application does not permanently delete Gmail messages. Emptying Trash is something Google does on its own schedule. You will see a confirmation summary and must choose Yes before anything is moved.
+Approved cleanup moves messages to Gmail Trash. You will see a confirmation summary and must choose Yes before anything is moved. Permanently delete is separate. It only applies to messages already in Trash, and it asks Yes or No. Yes deletes those messages forever. No leaves them in Trash.
 
 Accounts
 Up to 10 Gmail accounts can be connected. Each account has its own token, scan, and archive. One account cannot open another's archives.

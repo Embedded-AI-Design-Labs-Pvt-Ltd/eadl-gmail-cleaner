@@ -29,7 +29,7 @@ from eadl_gmail_cleaner.errors import (
 )
 from eadl_gmail_cleaner.services.controller import Controller
 from eadl_gmail_cleaner.gmail.classifier import build_report, overview_from_labels
-from eadl_gmail_cleaner.gmail.cleanup import execute_trash
+from eadl_gmail_cleaner.gmail.cleanup import execute_permanent_delete, execute_trash
 from eadl_gmail_cleaner.gmail.models import MessageView
 from eadl_gmail_cleaner.gmail.paging import collect_message_ids
 from eadl_gmail_cleaner.gmail.parse import parse_gmail_message
@@ -38,7 +38,7 @@ from eadl_gmail_cleaner.gmail.scanner import scan_mailbox
 from eadl_gmail_cleaner.gmail.storage_monitor import snapshot_from_drive_about, threshold_notice
 from eadl_gmail_cleaner.oauth.flow import LoopbackServer, build_authorization_url
 from eadl_gmail_cleaner.oauth.pkce import generate_pkce
-from eadl_gmail_cleaner.oauth.scopes import DEFAULT_SCOPES, FORBIDDEN_SCOPES, scopes_for
+from eadl_gmail_cleaner.oauth.scopes import DEFAULT_SCOPES, FORBIDDEN_SCOPES, MAIL_SCOPE, scopes_for
 from eadl_gmail_cleaner.security.redact import redact
 from eadl_gmail_cleaner.security.token_store import MemoryTokenStore
 
@@ -207,7 +207,11 @@ def test_default_scopes_are_least_privilege() -> None:
     assert "https://www.googleapis.com/auth/drive.metadata.readonly" not in scopes
     for forbidden in FORBIDDEN_SCOPES:
         assert forbidden not in scopes
+    assert MAIL_SCOPE not in scopes
     assert "gmail.insert" not in " ".join(scopes)
+    delete_scopes = scopes_for("permanent_delete")
+    assert MAIL_SCOPE in delete_scopes
+    assert "gmail.modify" in " ".join(delete_scopes)
 
 
 def test_authorization_url_has_no_password() -> None:
@@ -340,10 +344,66 @@ def test_cleanup_never_trashes_without_confirmation_or_verified_archive() -> Non
         execute_trash(trashed.append, message_ids=["other"], known_ids={"a"}, confirmed=True, verified_archive_ids=set(), archive_required_ids=set())
 
 
-def test_google_adapter_has_no_permanent_delete() -> None:
+def test_permanent_delete_is_only_for_trash_and_requires_yes() -> None:
     source = Path(__file__).parents[1].joinpath("src/eadl_gmail_cleaner/gmail/google_client.py").read_text(encoding="utf-8")
-    assert "messages().delete" not in source
-    assert ".delete(" not in source
+    assert "def delete_message" in source
+    assert "messages().delete" in source
+    deleted: list[str] = []
+    trash = {"id": "t1", "primary_category": "trash", "label_ids": ["TRASH"]}
+    inbox = {"id": "in1", "primary_category": "primary", "label_ids": ["INBOX"]}
+    with pytest.raises(ConfirmationRequired):
+        execute_permanent_delete(deleted.append, messages=[trash], confirmed=False)
+    with pytest.raises(IsolationError):
+        execute_permanent_delete(deleted.append, messages=[inbox], confirmed=True)
+    with pytest.raises(IsolationError):
+        execute_permanent_delete(deleted.append, messages=[trash, inbox], confirmed=True)
+    assert deleted == []
+    result = execute_permanent_delete(deleted.append, messages=[trash], confirmed=True)
+    assert result.deleted == ["t1"]
+    assert deleted == ["t1"]
+
+
+def test_controller_permanent_delete_checks_scope_and_trash(tmp_path: Path) -> None:
+    class Api:
+        def __init__(self) -> None:
+            self.deleted: list[str] = []
+
+        def delete_message(self, message_id):
+            self.deleted.append(message_id)
+            return {"id": message_id}
+
+    api = Api()
+    controller = _controller(tmp_path, api)
+    token = {
+        "access_token": "t",
+        "refresh_token": "r",
+        "expires_at": 9999999999,
+        "email": "a@gmail.com",
+        "scopes": list(DEFAULT_SCOPES),
+        "session_token": "s",
+    }
+    controller.tokens.save("a@gmail.com", token)
+    controller.accounts.add("a@gmail.com")
+    controller._remember_messages(
+        "a@gmail.com",
+        [
+            {"id": "trash-1", "primary_category": "trash", "label_ids": ["TRASH"], "size_bytes": 10, "subject": "Old"},
+            {"id": "inbox-1", "primary_category": "primary", "label_ids": ["INBOX"], "size_bytes": 10, "subject": "Keep"},
+        ],
+    )
+    with pytest.raises(ConfirmationRequired):
+        controller.permanent_delete("a@gmail.com", ["trash-1"], confirmed=False)
+    with pytest.raises(NeedsReconnect):
+        controller.permanent_delete("a@gmail.com", ["trash-1"], confirmed=True)
+    token["scopes"] = list(DEFAULT_SCOPES) + [MAIL_SCOPE]
+    controller.tokens.save("a@gmail.com", token)
+    with pytest.raises(IsolationError):
+        controller.permanent_delete("a@gmail.com", ["inbox-1"], confirmed=True)
+    assert api.deleted == []
+    result = controller.permanent_delete("a@gmail.com", ["trash-1"], confirmed=True)
+    assert result["deleted"] == ["trash-1"]
+    assert result["permanent_delete"] is True
+    assert api.deleted == ["trash-1"]
 
 
 def test_storage_figures_stay_unavailable_when_missing() -> None:

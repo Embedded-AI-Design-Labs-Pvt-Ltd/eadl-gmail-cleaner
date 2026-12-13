@@ -40,6 +40,7 @@ from eadl_gmail_cleaner import (
     __website__,
     copyright_lines,
 )
+from eadl_gmail_cleaner.errors import NeedsReconnect
 from eadl_gmail_cleaner.gmail.storage_monitor import GOOGLE_ONE_PLANS_URL
 from eadl_gmail_cleaner.oauth.scopes import GMAIL_ACCESS_REQUIRED, has_gmail_modify
 from eadl_gmail_cleaner.ui.theme import format_bytes
@@ -761,24 +762,37 @@ class MainWindow(QMainWindow):
 
     def _page_cleanup(self) -> QWidget:
         page, layout = self._feature("Cleanup confirmation")
-        layout.addWidget(self._muted("Approved messages move to Gmail Trash. They are not permanently deleted."))
+        layout.addWidget(
+            self._muted(
+                "Move selected mail to Gmail Trash. Trash can be restored for about 30 days. "
+                "Permanently delete is a separate step, and only for mail already in Trash. That step asks Yes or No."
+            )
+        )
         self.cleanup_summary = QLabel("Loading a cleanup preview…")
+        self._cleanup_category = None
         self.cleanup_summary.setWordWrap(True)
         self._cleanup_running = False
         layout.addWidget(self.cleanup_summary)
         self.cleanup_table = self._table(["", "Sender", "Subject", "Date", "Size", "Id"])
         layout.addWidget(self.cleanup_table, stretch=1)
         row = QHBoxLayout()
-        for category in ("suggested", "spam", "promotions", "social", "forums"):
+        for category in ("suggested", "trash", "spam", "promotions", "social", "forums"):
             button = QPushButton(category.title())
             button.setObjectName("secondary")
             button.clicked.connect(lambda _checked=False, name=category: self._load_category(None if name == "suggested" else name))
             row.addWidget(button)
         layout.addLayout(row)
+        actions = QHBoxLayout()
         trash = QPushButton("Move selected to Trash")
         trash.setObjectName("primary")
         trash.clicked.connect(self._confirm_trash)
-        layout.addWidget(trash, alignment=Qt.AlignmentFlag.AlignLeft)
+        actions.addWidget(trash)
+        wipe = QPushButton("Permanently delete selected")
+        wipe.setObjectName("secondary")
+        wipe.clicked.connect(self._confirm_permanent_delete)
+        actions.addWidget(wipe)
+        actions.addStretch(1)
+        layout.addLayout(actions)
         return page
 
     def _refresh_cleanup(self) -> None:
@@ -791,6 +805,7 @@ class MainWindow(QMainWindow):
         if self._cleanup_running:
             return
         self._cleanup_running = True
+        self._cleanup_category = category
         label = category or "suggested"
         self.cleanup_summary.setText(f"Loading {label} mail…")
         email = active["email"]
@@ -799,7 +814,10 @@ class MainWindow(QMainWindow):
             self._cleanup_running = False
             self._show_cleanup_rows(messages)
             if not messages:
-                self.cleanup_summary.setText(f"No {label} messages were found for cleanup.")
+                if category == "trash":
+                    self.cleanup_summary.setText("No messages were found in Trash.")
+                else:
+                    self.cleanup_summary.setText(f"No {label} messages were found for cleanup.")
 
         def failed(message: str) -> None:
             self._cleanup_running = False
@@ -816,6 +834,7 @@ class MainWindow(QMainWindow):
             return
         indexed = self.controller.indexed_messages(active["email"])
         messages = [indexed[item] for item in message_ids if item in indexed]
+        self._cleanup_category = None
         self._show_cleanup_rows(messages)
         self._show_feature("cleanup")
 
@@ -824,7 +843,16 @@ class MainWindow(QMainWindow):
         self._fill(self.cleanup_table, rows, check_column=0)
         self._set_checks(self.cleanup_table, True)
         total = sum(int(item["size_bytes"]) for item in messages)
-        self.cleanup_summary.setText(f"{len(messages)} message(s), {format_bytes(total)}. Starred and important mail is not preselected by the savings figure, but anything you check here will be included.")
+        if self._cleanup_category == "trash":
+            self.cleanup_summary.setText(
+                f"{len(messages)} message(s) in Trash, {format_bytes(total)}. "
+                "Permanently delete asks Yes or No. Yes removes the selected mail forever. No leaves it in Trash."
+            )
+        else:
+            self.cleanup_summary.setText(
+                f"{len(messages)} message(s), {format_bytes(total)}. "
+                "Starred and important mail is not preselected by the savings figure, but anything you check here will be included."
+            )
 
     def _confirm_trash(self) -> None:
         active = self.controller.active_account()
@@ -850,6 +878,58 @@ class MainWindow(QMainWindow):
             QMessageBox.warning(self, "Cleanup", str(exc))
             return
         QMessageBox.information(self, "Cleanup", f"Moved {len(result['trashed'])} message(s) to Trash. Nothing was permanently deleted.")
+
+    def _confirm_permanent_delete(self) -> None:
+        active = self.controller.active_account()
+        ids = self._checked_ids(self.cleanup_table, 5)
+        if not active or not ids:
+            return
+        if self._cleanup_category != "trash":
+            QMessageBox.information(
+                self,
+                "Permanent delete",
+                "Open Trash first. Only mail already in Trash can be permanently deleted.",
+            )
+            return
+        try:
+            preview = self.controller.permanent_delete_preview(active["email"], ids)
+        except Exception as exc:
+            QMessageBox.warning(self, "Permanent delete", str(exc))
+            return
+        answer = QMessageBox.question(
+            self,
+            "Permanent delete",
+            f"Permanently delete {preview['count']} message(s) ({format_bytes(preview['bytes'])}) from Trash?\n\n"
+            "Yes removes them forever. Gmail will not keep them for 30 days, and this app cannot restore them.\n"
+            "No leaves them in Trash.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        self._run_permanent_delete(active["email"], ids)
+
+    def _run_permanent_delete(self, email: str, ids: list[str]) -> None:
+        def job() -> dict:
+            try:
+                return self.controller.permanent_delete(email, ids, confirmed=True)
+            except NeedsReconnect:
+                self.controller.connect_google(email, purpose="permanent_delete")
+                return self.controller.permanent_delete(email, ids, confirmed=True)
+
+        def finished(result: dict) -> None:
+            QMessageBox.information(
+                self,
+                "Permanent delete",
+                f"Permanently deleted {len(result.get('deleted') or [])} message(s). They are gone from Trash.",
+            )
+            self._load_category("trash")
+
+        self.cleanup_summary.setText("Permanently deleting the selected Trash messages…")
+        self._delete_worker = _Worker(job)
+        self._delete_worker.ok.connect(finished)
+        self._delete_worker.err.connect(lambda message: QMessageBox.warning(self, "Permanent delete", message))
+        self._delete_worker.start()
 
     def _page_local(self) -> QWidget:
         page, layout = self._feature("Local archive")
