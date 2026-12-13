@@ -115,6 +115,20 @@ QTextBrowser {{
 """
 
 
+def format_gigabytes(value, *, estimated: bool = False) -> str:
+    """Folder and delete totals, always in decimal gigabytes."""
+    if value is None:
+        return "Unavailable"
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return "Unavailable"
+    text = f"{number / 1_000_000_000:.2f} GB"
+    if estimated:
+        return f"~{text}"
+    return text
+
+
 def format_bytes(value) -> str:
     if value is None:
         return "Unavailable"

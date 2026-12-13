@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import time
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -25,6 +24,7 @@ from eadl_gmail_cleaner.gmail.classifier import overview_from_labels
 from eadl_gmail_cleaner.gmail.cleanup import execute_permanent_delete, execute_trash, preview_cleanup, preview_permanent_delete
 from eadl_gmail_cleaner.gmail.models import ScanReport
 from eadl_gmail_cleaner.gmail.paging import collect_message_ids
+from eadl_gmail_cleaner.gmail import sizes as folder_sizes
 from eadl_gmail_cleaner.gmail.parse import decode_attachment_data, parse_gmail_message
 from eadl_gmail_cleaner.gmail.scanner import scan_mailbox
 from eadl_gmail_cleaner.gmail.storage_monitor import snapshot_from_drive_about, threshold_notice
@@ -57,7 +57,12 @@ FOLDER_QUERIES = {
     "promotions": "category:promotions -in:trash -is:starred -is:important",
     "forums": "category:forums -in:trash -is:starred -is:important",
     "social": "category:social -in:trash -is:starred -is:important",
+    "inbox": "in:inbox -is:starred -is:important",
 }
+
+# These folders sit in the inbox. Removing one reduces the inbox size.
+INBOX_PARTS = ("updates", "promotions", "purchases", "social", "forums")
+SCAN_FOLDERS = ("unread", "read", "updates", "promotions", "purchases", "inbox")
 
 RESTORE_LIMITATION = (
     "Gmail does not let a third-party app put a message back with its original message id. "
@@ -66,6 +71,14 @@ RESTORE_LIMITATION = (
     "Putting the original message back into Gmail requires the separate gmail.insert permission, "
     "which is requested only if you choose email restore. The default sign-in does not include it."
 )
+
+
+def _size_failure(exc: Exception) -> str:
+    text = str(exc)
+    lowered = text.lower()
+    if "403" in text or "limit" in lowered or "rate" in lowered:
+        return "Gmail limited this read. Scan again."
+    return "Size was not returned. Scan again."
 
 
 class Controller:
@@ -343,12 +356,36 @@ class Controller:
         measured = 0
         sample_count = 0
         for start in range(0, len(ids), 50):
-            if start:
-                time.sleep(0.4)
             raw = api.get_messages(ids[start : start + 50], message_format="minimal")
             measured += sum(int(item.get("sizeEstimate") or 0) for item in raw)
             sample_count += len(raw)
         return measured, sample_count
+
+    def _measure_stat(self, api, stat: dict, query: str) -> None:
+        count = int(stat.get("count") or 0)
+        stat["estimated"] = False
+        if count == 0:
+            stat["bytes"] = 0
+            return
+        sample_limit = count if count <= folder_sizes.FOLDER_EXACT_LIMIT else min(count, 1000)
+        try:
+            ids = collect_message_ids(
+                lambda q, token, page, service=api: service.list_messages(q, token, page),
+                query=query,
+                max_results=500,
+                limit=sample_limit,
+            )
+            sample = folder_sizes.spread_sample(ids, folder_sizes.FOLDER_EXACT_LIMIT)
+            measured, sample_count = self._measured_sizes(api, sample)
+        except Exception as exc:
+            stat["error"] = _size_failure(exc)
+            return
+        if sample_count == 0:
+            stat["error"] = "Gmail did not return a size. Scan again."
+            return
+        total_bytes, estimated = folder_sizes.scale_measured_bytes(measured, sample_count, count)
+        stat["bytes"] = total_bytes
+        stat["estimated"] = estimated
 
     def _fill_visible_sizes(self, api, overview: dict) -> None:
         """Total sizeEstimate for rows small enough to read without a full mailbox download."""
@@ -379,25 +416,30 @@ class Controller:
                     continue
                 query = by_name.get(name)
                 if not query:
+                    stat["error"] = "Size was not returned. Scan again."
                     continue
-                sample_limit = count if count <= 500 else 100
+                sample_limit = count if count <= folder_sizes.FOLDER_EXACT_LIMIT else min(count, 1000)
                 try:
                     ids = collect_message_ids(
                         lambda q, token, page, service=api: service.list_messages(q, token, page),
                         query=query,
+                        max_results=500,
                         limit=sample_limit,
                     )
-                    measured, sample_count = self._measured_sizes(api, ids)
-                except Exception:
+                    sample = folder_sizes.spread_sample(ids, folder_sizes.FOLDER_EXACT_LIMIT)
+                    measured, sample_count = self._measured_sizes(api, sample)
+                except Exception as exc:
+                    stat["error"] = _size_failure(exc)
                     continue
-                if sample_count == 0:
-                    stat["bytes"] = 0
+                if count > 0 and sample_count == 0:
+                    stat["error"] = "Gmail did not return a size. Scan again."
                     continue
-                if count > 500:
-                    stat["bytes"] = int(measured * count / sample_count)
-                    stat["estimated"] = True
-                else:
-                    stat["bytes"] = measured
+                total_bytes, estimated = folder_sizes.scale_measured_bytes(measured, sample_count, count)
+                stat["bytes"] = total_bytes
+                stat["estimated"] = estimated
+        inbox = overview.get("inbox")
+        if isinstance(inbox, dict):
+            self._measure_stat(api, inbox, "in:inbox")
         suggested = ("spam", "promotions", "social", "forums")
         overview["potential_savings_bytes"] = sum(
             int((overview.get("categories") or {}).get(name, {}).get("bytes") or 0) for name in suggested
@@ -405,6 +447,11 @@ class Controller:
         overview["potential_savings_estimated"] = any(
             (overview.get("categories") or {}).get(name, {}).get("estimated") for name in suggested
         )
+        inbox_error = isinstance(overview.get("inbox"), dict) and overview["inbox"].get("error")
+        if inbox_error or any(stat.get("error") for section in queries for stat in (overview.get(section) or {}).values()):
+            overview["note"] = (
+                f"{overview.get('note') or ''} Some sizes were not returned because Gmail limited the read. Scan again for those rows."
+            ).strip()
 
     def category_overview(self, email: str | None = None) -> dict:
         """Show Gmail's own category counts without downloading every message."""
@@ -515,9 +562,30 @@ class Controller:
             for raw in raws
         ]
         self._remember_messages(account.email, rows)
+        folders = []
+        if not continue_scan:
+            for state in SCAN_FOLDERS:
+                preview = self.preview_read_state_folder(account.email, state=state)
+                folders.append(
+                    {
+                        "state": state,
+                        "count": preview["count"],
+                        "bytes": preview["bytes"],
+                        "estimated": bool(preview.get("estimated")),
+                    }
+                )
+            self._remember_folder_sizes(account.email, folders)
+        counted = [item for item in folders if item["state"] in {"unread", "read"}]
+        total_bytes = sum(int(item["bytes"]) for item in counted)
+        total_count = sum(int(item["count"]) for item in counted)
         self.activity.write(
             "deeper_scan",
-            f"Listed {len(rows)} message id(s) and sizes for cleanup selection.",
+            (
+                f"Unread and read sizes: {total_count} message(s), {total_bytes} bytes. "
+                f"Listed {len(rows)} message id(s)."
+                if folders
+                else f"Listed {len(rows)} message id(s) and sizes for cleanup selection."
+            ),
             account=account.email,
         )
         return {
@@ -529,6 +597,9 @@ class Controller:
             "shown": len(rows),
             "mailbox_messages": mailbox_messages,
             "more": bool(self._deeper_page.get(account.email)),
+            "folders": folders,
+            "total_count": total_count,
+            "total_bytes": total_bytes,
         }
 
     def _folder_key(self, state: str) -> str:
@@ -542,24 +613,72 @@ class Controller:
     def _read_state_query(self, state: str) -> str:
         return FOLDER_QUERIES[self._folder_key(state)]
 
-    def _clear_deleted_folder(self, email: str, state: str) -> None:
-        """Drop a fully deleted folder from the saved scan so the dashboard no longer counts it."""
+    def _remember_folder_sizes(self, email: str, folders: list[dict]) -> None:
+        """Keep the latest folder sizes, including inbox, for the dashboard."""
+        path = self._overview_path(email)
+        overview: dict = {}
+        if path.exists():
+            try:
+                loaded = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError):
+                loaded = {}
+            if isinstance(loaded, dict):
+                overview = loaded
+        categories = overview.get("categories")
+        if not isinstance(categories, dict):
+            categories = {}
+            overview["categories"] = categories
+        filters = overview.get("filters")
+        if not isinstance(filters, dict):
+            filters = {}
+            overview["filters"] = filters
+        for item in folders:
+            row = {
+                "count": int(item.get("count") or 0),
+                "bytes": int(item.get("bytes") or 0),
+                "estimated": bool(item.get("estimated")),
+            }
+            state = str(item.get("state") or "")
+            if state == "inbox":
+                overview["inbox"] = row
+            elif state in {"unread", "read"}:
+                filters[state] = row
+            elif state:
+                categories[state] = row
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(json.dumps(overview, indent=2), encoding="utf-8")
+
+    def _clear_deleted_folder(self, email: str, state: str, *, removed_bytes: int = 0, removed_count: int = 0) -> dict:
+        """Drop a removed folder from the saved scan and reduce the inbox size."""
         path = self._overview_path(email)
         if not path.exists():
-            return
+            return {}
         try:
             overview = json.loads(path.read_text(encoding="utf-8"))
         except (OSError, json.JSONDecodeError):
-            return
+            return {}
         if not isinstance(overview, dict):
-            return
-        section = "filters" if state in {"unread", "read"} else "categories"
-        group = overview.get(section)
-        if isinstance(group, dict) and isinstance(group.get(state), dict):
-            group[state]["count"] = 0
-            group[state]["bytes"] = 0
-            group[state]["estimated"] = False
+            return {}
+        if state == "inbox":
+            overview["inbox"] = {"count": 0, "bytes": 0, "estimated": False}
+        else:
+            section = "filters" if state in {"unread", "read"} else "categories"
+            group = overview.get(section)
+            if isinstance(group, dict) and isinstance(group.get(state), dict):
+                group[state]["count"] = 0
+                group[state]["bytes"] = 0
+                group[state]["estimated"] = False
+            if state in INBOX_PARTS:
+                inbox = overview.get("inbox")
+                if not isinstance(inbox, dict):
+                    inbox = {"count": 0, "bytes": 0, "estimated": False}
+                    overview["inbox"] = inbox
+                if inbox.get("bytes") is not None:
+                    inbox["bytes"] = max(0, int(inbox.get("bytes") or 0) - int(removed_bytes))
+                inbox["count"] = max(0, int(inbox.get("count") or 0) - int(removed_count))
         path.write_text(json.dumps(overview, indent=2), encoding="utf-8")
+        inbox = overview.get("inbox")
+        return inbox if isinstance(inbox, dict) else {}
 
     def fetch_read_state(self, email: str | None = None, *, state: str, limit: int = 100, continue_scan: bool = False) -> dict:
         """One page of a mail folder that can be permanently deleted."""
@@ -623,27 +742,22 @@ class Controller:
             if message_id not in known:
                 known.add(message_id)
                 seen.append(message_id)
-        measured = 0
-        samples: list[dict] = []
-        for start in range(0, len(seen), 50):
-            chunk = seen[start : start + 50]
-            raws = api.get_messages(chunk, message_format="metadata", metadata_headers=["Subject", "From", "Date"]) if chunk else []
-            for raw in raws:
-                view = parse_gmail_message(
-                    raw,
-                    now=self.now(),
-                    large_message_bytes=self.settings.large_message_bytes,
-                    large_attachment_bytes=self.settings.large_attachment_bytes,
-                )
-                measured += int(view.size_bytes or 0)
-                if len(samples) < 20:
-                    subject = view.subject or "(no subject)"
-                    sender = view.sender or ""
-                    content = f"{subject} — {sender}" if sender else subject
-                    samples.append({"content": content, "size_bytes": int(view.size_bytes or 0)})
-        plan = {"ids": seen, "bytes": measured, "samples": samples}
+        sample_ids = folder_sizes.spread_sample(seen, folder_sizes.FOLDER_EXACT_LIMIT)
+        measured, returned = self._measured_sizes(api, sample_ids)
+        if seen and returned == 0:
+            raise NeedsReconnect("Gmail did not return sizes for this folder. Wait a minute and scan again.")
+        total_bytes, estimated = folder_sizes.scale_measured_bytes(measured, returned, len(seen))
+        samples = [{"content": "Message", "size_bytes": total_bytes}] if total_bytes else []
+        plan = {"ids": seen, "bytes": total_bytes, "samples": samples, "estimated": estimated}
         self._folder_plan[(account.email, state)] = plan
-        return {"email": account.email, "state": state, "count": len(seen), "bytes": measured, "samples": samples}
+        return {
+            "email": account.email,
+            "state": state,
+            "count": len(seen),
+            "bytes": total_bytes,
+            "estimated": estimated,
+            "samples": samples,
+        }
 
     def permanent_delete_read_state_folder(self, email: str | None = None, *, state: str, confirmed: bool) -> dict:
         """Permanently delete one whole mail folder. Starred and important mail stay, except Trash which is removed entirely."""
@@ -657,7 +771,12 @@ class Controller:
         plan = self._folder_plan.get((account.email, state))
         if not plan:
             preview = self.preview_read_state_folder(account.email, state=state)
-            plan = {"ids": self._folder_plan[(account.email, state)]["ids"], "bytes": preview["bytes"], "samples": preview["samples"]}
+            plan = {
+                "ids": self._folder_plan[(account.email, state)]["ids"],
+                "bytes": preview["bytes"],
+                "samples": preview["samples"],
+                "estimated": bool(preview.get("estimated")),
+            }
         ids = list(plan["ids"])
         api = self._api(account.email)
         deleted: list[str] = []
@@ -687,8 +806,14 @@ class Controller:
             total_size = None
             total_limit = None
         self._forget_messages(account.email, ids)
+        inbox_after: dict = {}
         if complete:
-            self._clear_deleted_folder(account.email, state)
+            inbox_after = self._clear_deleted_folder(
+                account.email,
+                state,
+                removed_bytes=int(plan["bytes"]),
+                removed_count=len(ids),
+            )
         self._folder_plan.pop((account.email, state), None)
         self._state_page.setdefault(account.email, {})[state] = None
         label = "cleaned completely" if complete else "delete started"
@@ -703,6 +828,7 @@ class Controller:
             total_size_bytes=total_size,
             total_limit_bytes=total_limit,
             total_messages=total_messages,
+            estimated=bool(plan.get("estimated")),
         )
         cache = self._load_roster_cache()
         row = cache.get(account.email) if isinstance(cache.get(account.email), dict) else {}
@@ -728,11 +854,79 @@ class Controller:
             "deleted": deleted,
             "count": len(ids),
             "bytes": int(plan["bytes"]),
+            "estimated": bool(plan.get("estimated")),
             "complete": complete,
             "total_messages": total_messages,
             "total_size_bytes": total_size,
             "total_limit_bytes": total_limit,
             "removed": recorded,
+            "inbox_bytes": inbox_after.get("bytes"),
+            "inbox_count": inbox_after.get("count"),
+            "inbox_estimated": bool(inbox_after.get("estimated")),
+        }
+
+    def move_read_state_folder(self, email: str | None = None, *, state: str, confirmed: bool) -> dict:
+        """Move one whole mail folder to Trash and reduce the inbox size. Starred and important mail stay."""
+        if not confirmed:
+            raise ConfirmationRequired("The folder stays until you choose Yes to move it to Trash.")
+        state = self._folder_key(state)
+        if state == "trash":
+            raise ValueError("Trash is already the Trash folder. Choose Inbox, Updates, Promotions, or Purchases.")
+        account = self._require_account(email)
+        plan = self._folder_plan.get((account.email, state))
+        if not plan:
+            preview = self.preview_read_state_folder(account.email, state=state)
+            plan = self._folder_plan[(account.email, state)]
+            plan = {**plan, "bytes": preview["bytes"], "estimated": preview.get("estimated")}
+        ids = list(plan["ids"])
+        api = self._api(account.email)
+        moved: list[str] = []
+        if hasattr(api, "batch_modify"):
+            for start in range(0, len(ids), 1000):
+                chunk = ids[start : start + 1000]
+                api.batch_modify(chunk, add_labels=["TRASH"], remove_labels=["INBOX"])
+                moved.extend(chunk)
+        elif hasattr(api, "trash_message"):
+            for message_id in ids:
+                try:
+                    api.trash_message(message_id)
+                except MessageGone:
+                    pass
+                moved.append(message_id)
+        else:
+            raise NeedsReconnect("Gmail cannot move this folder to Trash from here. Reconnect and allow Gmail access.")
+        remaining = collect_message_ids(api.list_messages, query=self._read_state_query(state), max_results=500, limit=1)
+        complete = not remaining
+        inbox_after: dict = {}
+        if complete:
+            inbox_after = self._clear_deleted_folder(
+                account.email,
+                state,
+                removed_bytes=int(plan["bytes"]),
+                removed_count=len(ids),
+            )
+        self._forget_messages(account.email, ids)
+        self._folder_plan.pop((account.email, state), None)
+        self._state_page.setdefault(account.email, {})[state] = None
+        inbox_bytes = inbox_after.get("bytes")
+        inbox_text = f"{int(inbox_bytes)} bytes" if inbox_bytes is not None else "not measured"
+        self.activity.write(
+            "folder_moved",
+            (
+                f"Moved the complete {state} folder to Trash, {len(ids)} message(s), {int(plan['bytes'])} bytes. "
+                f"Inbox size is now {inbox_text}. Starred and important mail stayed. Nothing was permanently deleted."
+            ),
+            account=account.email,
+        )
+        return {
+            "moved": moved,
+            "count": len(ids),
+            "bytes": int(plan["bytes"]),
+            "estimated": bool(plan.get("estimated")),
+            "complete": complete,
+            "inbox_bytes": inbox_bytes,
+            "inbox_count": inbox_after.get("count"),
+            "inbox_estimated": bool(inbox_after.get("estimated")),
         }
 
     def record_removal(
@@ -747,6 +941,7 @@ class Controller:
         total_size_bytes: int | None = None,
         total_limit_bytes: int | None = None,
         total_messages: int | None = None,
+        estimated: bool = False,
     ) -> dict:
         """Remember size and content of mail that was permanently deleted on this computer."""
         account = self._require_account(email)
@@ -780,6 +975,7 @@ class Controller:
             "total_size_bytes": total_size_bytes,
             "total_limit_bytes": total_limit_bytes,
             "total_messages": total_messages,
+            "estimated": bool(estimated),
         }
         store[account.email] = current
         path.write_text(json.dumps(store, indent=2), encoding="utf-8")
@@ -1507,6 +1703,7 @@ class Controller:
             savings = int((overview or {}).get("potential_savings_bytes") or 0)
             savings_estimated = bool((overview or {}).get("potential_savings_estimated"))
         removed = self.removal_summary(active["email"] if active else None)
+        inbox = (overview or {}).get("inbox") if isinstance((overview or {}).get("inbox"), dict) else {}
         latest = removed.get("latest") if isinstance(removed.get("latest"), dict) else None
         if latest and latest.get("total_size_bytes") is not None:
             gmail_used = int(latest["total_size_bytes"])
@@ -1526,6 +1723,9 @@ class Controller:
             "subscription": subscription_label,
             "gmail_used_bytes": gmail_used,
             "gmail_limit_bytes": gmail_limit,
+            "inbox_bytes": inbox.get("bytes") if inbox else None,
+            "inbox_count": inbox.get("count") if inbox else None,
+            "inbox_estimated": bool(inbox.get("estimated")) if inbox else False,
             "gmail_messages": scanned if overview or report else None,
             "configured": self.startup_status().ok,
             "removed": removed,

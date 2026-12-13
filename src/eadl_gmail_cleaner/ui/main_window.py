@@ -45,7 +45,7 @@ from eadl_gmail_cleaner.errors import NeedsReconnect
 from eadl_gmail_cleaner.gmail.storage_monitor import GOOGLE_ONE_PLANS_URL
 from eadl_gmail_cleaner.oauth.scopes import GMAIL_ACCESS_REQUIRED, has_gmail_modify, has_permanent_delete
 from eadl_gmail_cleaner.services.controller import FOLDER_QUERIES
-from eadl_gmail_cleaner.ui.theme import format_bytes
+from eadl_gmail_cleaner.ui.theme import format_bytes, format_gigabytes
 
 NAV = [
     ("Dashboard", "dashboard"),
@@ -384,6 +384,7 @@ class MainWindow(QMainWindow):
             ("local", "Local archive"),
             ("cloud", "Cloud archive"),
             ("gmail", "Gmail storage"),
+            ("inbox", "Inbox"),
             ("plan", "Subscription"),
             ("removed", "Permanently removed"),
         ]
@@ -439,13 +440,14 @@ class MainWindow(QMainWindow):
         data = self.controller.dashboard()
         self.dash_cards["accounts"].setText(str(data["accounts"]))
         self.dash_cards["scanned"].setText(f"{int(data['scanned']):,}")
-        self.dash_cards["savings"].setText(format_bytes(int(data.get("saved_bytes") or 0)))
+        self.dash_cards["savings"].setText(format_gigabytes(int(data.get("saved_bytes") or 0)))
         self.dash_cards["local"].setText(format_bytes(data["local_archive_bytes"]))
         cloud = data["cloud_archive"]
         if isinstance(cloud, str) and cloud.isdigit():
             cloud = format_bytes(int(cloud))
         self.dash_cards["cloud"].setText(str(cloud))
         self.dash_cards["gmail"].setText(self._gmail_storage_text(data))
+        self.dash_cards["inbox"].setText(self._inbox_size_text(data))
         self.dash_cards["plan"].setText(str(data["subscription"])[:180])
         self._paint_removed(data.get("removed") or {})
         roster = self._roster_or_empty()
@@ -470,21 +472,21 @@ class MainWindow(QMainWindow):
             self._fill(self.removed_table, [])
             return
         kind = str(latest.get("kind") or "mail")
-        removed_size = format_bytes(int(latest.get("bytes") or 0))
+        removed_size = format_gigabytes(int(latest.get("bytes") or 0), estimated=bool(latest.get("estimated")))
         removed_count = int(latest.get("count") or 0)
         if latest.get("complete"):
             total_now = latest.get("total_size_bytes")
             if total_now is None:
                 total_text = "not measured yet"
             elif latest.get("total_limit_bytes"):
-                total_text = f"{format_bytes(int(total_now))} of {format_bytes(int(latest['total_limit_bytes']))}"
+                total_text = f"{format_gigabytes(int(total_now))} of {format_gigabytes(int(latest['total_limit_bytes']))}"
             else:
-                total_text = format_bytes(int(total_now))
+                total_text = format_gigabytes(int(total_now))
             self.removed_status.setText(
                 f"{kind.capitalize()} cleaned completely. "
                 f"Removed {removed_count:,} message(s). Saved size {removed_size}. "
                 f"Total size now {total_text}. "
-                f"Total permanently removed: {format_bytes(total)}. "
+                f"Total permanently removed: {format_gigabytes(total)}. "
                 "They are not in Trash and cannot be restored."
             )
         else:
@@ -569,6 +571,16 @@ class MainWindow(QMainWindow):
         self._show_feature("scanner")
         self._defer_scan = False
         self._run_deeper(continue_scan=False)
+
+    def _inbox_size_text(self, data: dict) -> str:
+        used = data.get("inbox_bytes")
+        if used is None:
+            return "Not measured"
+        count = data.get("inbox_count")
+        size = format_gigabytes(used, estimated=bool(data.get("inbox_estimated")))
+        if count is None:
+            return size
+        return f"{size} · {int(count):,}"
 
     def _gmail_storage_text(self, data: dict) -> str:
         used = data.get("gmail_used_bytes")
@@ -731,6 +743,10 @@ class MainWindow(QMainWindow):
         layout.addWidget(self.scan_table)
         self.filter_table = self._scanner_table(["Filter", "Messages", "Size"])
         layout.addWidget(self.filter_table)
+        layout.addWidget(self._title("Inbox folders"))
+        self.inbox_table = self._scanner_table(["Folder", "Messages", "Size"])
+        self.inbox_table.setMaximumHeight(180)
+        layout.addWidget(self.inbox_table)
         button = QPushButton("Scan active account")
         button.setObjectName("primary")
         button.clicked.connect(self._run_scan)
@@ -743,12 +759,13 @@ class MainWindow(QMainWindow):
         ))
         self.folder_choice = QComboBox()
         for label, key in (
+            ("Updates", "updates"),
+            ("Promotions", "promotions"),
+            ("Purchases", "purchases"),
+            ("Inbox", "inbox"),
             ("Unread", "unread"),
             ("Read", "read"),
-            ("Updates", "updates"),
             ("Trash", "trash"),
-            ("Purchases", "purchases"),
-            ("Promotions", "promotions"),
             ("Forums", "forums"),
             ("Social", "social"),
         ):
@@ -768,6 +785,7 @@ class MainWindow(QMainWindow):
             ("Scan folder", lambda: self._run_read_state(self._chosen_folder(), continue_scan=False), True),
             ("More", lambda: self._run_read_state(self._state_kind or self._chosen_folder(), continue_scan=True), False),
             ("Select all", self._select_complete_folder, False),
+            ("Move folder to Trash", self._move_complete_folder, False),
             ("Permanently delete", self._delete_read_state, False),
         ):
             state_button = QPushButton(label)
@@ -782,6 +800,9 @@ class MainWindow(QMainWindow):
         self.deeper_status = QLabel("Deeper scan has not been started.")
         self.deeper_status.setWordWrap(True)
         layout.addWidget(self.deeper_status)
+        self.deeper_report = self._table(["Folder", "Messages", "Size"])
+        self.deeper_report.setMaximumHeight(260)
+        layout.addWidget(self.deeper_report)
         self.deeper_table = self._table(["", "Subject", "Size", "Id"])
         layout.addWidget(self.deeper_table)
         deeper_row = QHBoxLayout()
@@ -794,8 +815,16 @@ class MainWindow(QMainWindow):
         clean = QPushButton("Clean selected")
         clean.setObjectName("secondary")
         clean.clicked.connect(self._clean_deeper)
+        wipe_unread = QPushButton("Delete all unread")
+        wipe_unread.setObjectName("secondary")
+        wipe_unread.clicked.connect(lambda: self._delete_reported_folder("unread"))
+        wipe_read = QPushButton("Delete all read")
+        wipe_read.setObjectName("secondary")
+        wipe_read.clicked.connect(lambda: self._delete_reported_folder("read"))
         deeper_row.addWidget(start)
         deeper_row.addWidget(more)
+        deeper_row.addWidget(wipe_unread)
+        deeper_row.addWidget(wipe_read)
         deeper_row.addWidget(clean)
         layout.addLayout(deeper_row)
         return self._scroll(page)
@@ -829,7 +858,7 @@ class MainWindow(QMainWindow):
 
         def size_cell(stat: dict) -> str:
             if stat.get("bytes") is None:
-                return "Not available"
+                return str(stat.get("error") or "Scan again")
             text = format_bytes(stat["bytes"])
             if stat.get("estimated"):
                 return f"~{text}"
@@ -843,6 +872,18 @@ class MainWindow(QMainWindow):
             self.filter_table,
             [[name, f"{int(stat['count']):,}", size_cell(stat)] for name, stat in data["filters"].items()],
         )
+        folder_rows = []
+        for key, label in (
+            ("updates", "Updates"),
+            ("promotions", "Promotions"),
+            ("purchases", "Purchases"),
+        ):
+            stat = (data.get("categories") or {}).get(key) or {"count": 0, "bytes": None}
+            folder_rows.append([label, f"{int(stat.get('count') or 0):,}", size_cell(stat)])
+        inbox = data.get("inbox") if isinstance(data.get("inbox"), dict) else {"count": 0, "bytes": None}
+        folder_rows.append(["Inbox", f"{int(inbox.get('count') or 0):,}", size_cell(inbox)])
+        if hasattr(self, "inbox_table"):
+            self._fill(self.inbox_table, folder_rows)
 
     def _run_scan(self, *, open_dashboard: bool = False) -> None:
         if self._scan_running:
@@ -876,11 +917,63 @@ class MainWindow(QMainWindow):
         if not active:
             self.deeper_status.setText("Connect a Gmail account before the deeper scan.")
             return
-        self.deeper_status.setText(f"Reading message ids and sizes for {active['email']}…")
+        if continue_scan:
+            self.deeper_status.setText(f"Reading more message ids for {active['email']}…")
+        else:
+            self.deeper_status.setText(
+                f"Measuring the unread and read folders for {active['email']}… "
+                "A large mailbox can take a minute. Gmail limits how fast sizes can be read."
+            )
         self._deeper_worker = _Worker(lambda: self.controller.deeper_scan(continue_scan=continue_scan))
         self._deeper_worker.ok.connect(lambda result: self._paint_deeper(result, append=continue_scan))
         self._deeper_worker.err.connect(lambda message: self.deeper_status.setText(message))
         self._deeper_worker.start()
+
+    def _paint_deeper_report(self, result: dict) -> None:
+        folders = list(result.get("folders") or [])
+        if not folders:
+            return
+        labels = {
+            "unread": "Unread",
+            "read": "Read",
+            "updates": "Updates",
+            "promotions": "Promotions",
+            "purchases": "Purchases",
+            "inbox": "Inbox",
+        }
+        rows = [
+            [
+                labels.get(item["state"], item["state"]),
+                f"{int(item['count']):,}",
+                format_gigabytes(item["bytes"], estimated=bool(item.get("estimated"))),
+            ]
+            for item in folders
+        ]
+        total_estimated = any(item.get("estimated") for item in folders if item["state"] in {"unread", "read"})
+        rows.append(
+            [
+                "Unread + read",
+                f"{int(result.get('total_count') or 0):,}",
+                format_gigabytes(result.get("total_bytes") or 0, estimated=total_estimated),
+            ]
+        )
+        self._fill(self.deeper_report, rows)
+        self._deeper_folders = {item["state"]: item for item in folders}
+
+    def _delete_reported_folder(self, state: str) -> None:
+        folder = (getattr(self, "_deeper_folders", {}) or {}).get(state)
+        if not folder:
+            self.deeper_status.setText("Run Deeper scan first so the unread and read sizes are shown.")
+            return
+        self._state_kind = state
+        self._state_folder_selected = state
+        self._folder_preview = {
+            "state": state,
+            "count": folder["count"],
+            "bytes": folder["bytes"],
+            "estimated": bool(folder.get("estimated")),
+        }
+        self._confirm_complete_folder(self._folder_preview)
 
     def _paint_deeper(self, result: dict, *, append: bool) -> None:
         incoming = [
@@ -896,8 +989,30 @@ class MainWindow(QMainWindow):
                 existing.append(["", subject.text() if subject else "", size.text() if size else "", message_id.text() if message_id else ""])
             incoming = existing + incoming
         self._fill(self.deeper_table, incoming, check_column=0)
+        if result.get("folders"):
+            self._paint_deeper_report(result)
         mailbox = result.get("mailbox_messages")
         total = f"{int(mailbox):,} messages in this mailbox. " if mailbox is not None else ""
+        if result.get("folders"):
+            unread = next((item for item in result["folders"] if item["state"] == "unread"), None)
+            read = next((item for item in result["folders"] if item["state"] == "read"), None)
+            unread_text = (
+                format_gigabytes(unread["bytes"], estimated=bool(unread.get("estimated"))) if unread else "0.00 GB"
+            )
+            read_text = format_gigabytes(read["bytes"], estimated=bool(read.get("estimated"))) if read else "0.00 GB"
+            total_estimated = any(item.get("estimated") for item in result["folders"] if item["state"] in {"unread", "read"})
+            inbox = next((item for item in result["folders"] if item["state"] == "inbox"), None)
+            inbox_text = (
+                format_gigabytes(inbox["bytes"], estimated=bool(inbox.get("estimated"))) if inbox else "not measured"
+            )
+            self.deeper_status.setText(
+                f"{total}Unread {unread_text}. Read {read_text}. "
+                f"Unread + read {format_gigabytes(result.get('total_bytes') or 0, estimated=total_estimated)}. "
+                f"Inbox {inbox_text}. Updates, promotions, and purchases are listed with it. "
+                "Moving or deleting one of those folders reduces the inbox size. "
+                "A tilde means the size is estimated from a sample."
+            )
+            return
         more = "More ids are available." if result.get("more") else "This is the last page in this pass."
         self.deeper_status.setText(f"{total}Showing {self.deeper_table.rowCount()} message id(s) and sizes. {more}")
 
@@ -961,7 +1076,8 @@ class MainWindow(QMainWindow):
                 return
             self._folder_preview = preview
             self.state_status.setText(
-                f"{kind.capitalize()} scanned: {int(preview['count']):,} message(s), {format_bytes(preview['bytes'])}. "
+                f"{kind.capitalize()} scanned: {int(preview['count']):,} message(s), "
+                f"{format_gigabytes(preview['bytes'], estimated=bool(preview.get('estimated')))}. "
                 "Select all, then Permanently delete, to remove the whole folder."
             )
 
@@ -980,7 +1096,8 @@ class MainWindow(QMainWindow):
         if isinstance(self._folder_preview, dict) and self._folder_preview.get("state") == kind:
             preview = self._folder_preview
             self.state_status.setText(
-                f"Complete {kind} folder selected: {int(preview['count']):,} message(s), {format_bytes(preview['bytes'])}. "
+                f"Complete {kind} folder selected: {int(preview['count']):,} message(s), "
+                f"{format_gigabytes(preview['bytes'], estimated=bool(preview.get('estimated')))}. "
                 f"Permanently delete removes that whole folder.{stay}"
             )
             return
@@ -992,7 +1109,8 @@ class MainWindow(QMainWindow):
                 return
             self._folder_preview = preview
             self.state_status.setText(
-                f"Complete {kind} folder selected: {int(preview['count']):,} message(s), {format_bytes(preview['bytes'])}. "
+                f"Complete {kind} folder selected: {int(preview['count']):,} message(s), "
+                f"{format_gigabytes(preview['bytes'], estimated=bool(preview.get('estimated')))}. "
                 "Permanently delete removes that whole folder. Starred and important mail stay."
             )
 
@@ -1046,6 +1164,74 @@ class MainWindow(QMainWindow):
         self._state_delete_worker.err.connect(lambda message: QMessageBox.warning(self, "Delete selected", message))
         self._state_delete_worker.start()
 
+    def _move_complete_folder(self) -> None:
+        kind = self._state_folder_selected if self._state_folder_selected in FOLDER_QUERIES else self._state_kind
+        if kind not in FOLDER_QUERIES:
+            self.state_status.setText("Scan a folder first, then move it.")
+            return
+        if kind == "trash":
+            self.state_status.setText("Trash is already the Trash folder.")
+            return
+        active = self.controller.active_account()
+        if not active:
+            self.state_status.setText("Connect a Gmail account before moving a folder.")
+            return
+        preview = self._folder_preview if isinstance(self._folder_preview, dict) and self._folder_preview.get("state") == kind else None
+        if preview is None:
+            self.state_status.setText(f"Reading the complete {kind} folder and its size…")
+            self._folder_preview_worker = _Worker(lambda: self.controller.preview_read_state_folder(state=kind))
+            self._folder_preview_worker.ok.connect(self._confirm_move_folder)
+            self._folder_preview_worker.err.connect(lambda message: self.state_status.setText(message))
+            self._folder_preview_worker.start()
+            return
+        self._confirm_move_folder(preview)
+
+    def _confirm_move_folder(self, preview: dict) -> None:
+        kind = str(preview.get("state") or self._state_kind)
+        count = int(preview.get("count") or 0)
+        if count == 0:
+            self.state_status.setText(f"The {kind} folder is already empty.")
+            return
+        answer = QMessageBox.question(
+            self,
+            "Move to Trash",
+            f"Move the complete {kind} folder to Trash?\n\n"
+            f"{count:,} message(s), {format_gigabytes(preview.get('bytes') or 0, estimated=bool(preview.get('estimated')))}.\n\n"
+            "Yes moves that folder out of the inbox. Gmail can restore Trash for about 30 days. "
+            "Starred and important mail stay. The inbox size on the dashboard drops by this folder.\n"
+            "No leaves the folder where it is.",
+            QMessageBox.StandardButton.Yes | QMessageBox.StandardButton.No,
+            QMessageBox.StandardButton.No,
+        )
+        if answer != QMessageBox.StandardButton.Yes:
+            return
+        active = self.controller.active_account()
+        if not active:
+            return
+
+        def job() -> dict:
+            return self.controller.move_read_state_folder(active["email"], state=kind, confirmed=True)
+
+        def finished(result: dict) -> None:
+            self._state_rows = []
+            self._state_folder_selected = ""
+            self._folder_preview = None
+            self._fill(self.state_table, [])
+            inbox = result.get("inbox_bytes")
+            inbox_text = "not measured" if inbox is None else format_gigabytes(inbox, estimated=bool(result.get("inbox_estimated")))
+            self._show_feature("dashboard")
+            if hasattr(self, "removed_status"):
+                self.removed_status.setText(
+                    f"Moved the {kind} folder to Trash. Inbox is now {inbox_text}. "
+                    "Nothing was permanently deleted. Restore it from Trash within about 30 days if you still need it."
+                )
+
+        self.state_status.setText(f"Moving the complete {kind} folder to Trash…")
+        self._state_move_worker = _Worker(job)
+        self._state_move_worker.ok.connect(finished)
+        self._state_move_worker.err.connect(lambda message: QMessageBox.warning(self, "Move to Trash", message))
+        self._state_move_worker.start()
+
     def _delete_complete_folder(self, kind: str) -> None:
         active = self.controller.active_account()
         if not active:
@@ -1071,7 +1257,7 @@ class MainWindow(QMainWindow):
             self,
             "Permanently delete",
             f"Permanently delete the complete {kind} folder?\n\n"
-            f"{count:,} message(s), {format_bytes(preview.get('bytes') or 0)}.\n\n"
+            f"{count:,} message(s), {format_gigabytes(preview.get('bytes') or 0, estimated=bool(preview.get('estimated')))}.\n\n"
             + (
                 "Yes removes the whole Trash folder now. It cannot be restored.\n"
                 if kind == "trash"

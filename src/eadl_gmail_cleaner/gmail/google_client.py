@@ -6,9 +6,64 @@ and is limited to messages the caller has already confirmed are in Trash.
 
 from __future__ import annotations
 
+import re
+import time
+
 from eadl_gmail_cleaner.errors import MessageGone, NeedsReconnect
-from eadl_gmail_cleaner.oauth.scopes import PERMANENT_DELETE_REQUIRED
-from eadl_gmail_cleaner.gmail.retry import RetryableError, with_retry
+from eadl_gmail_cleaner.oauth.scopes import GMAIL_ACCESS_REQUIRED, PERMANENT_DELETE_REQUIRED
+from eadl_gmail_cleaner.gmail.retry import QuotaPacer, RetryableError, with_retry
+
+_RATE_LIMIT_MESSAGE = "Gmail is limiting how fast mail can be read. Wait a minute and scan again."
+_DAILY_LIMIT_MESSAGE = "Gmail's daily read limit was reached. Scan again later."
+
+
+def _error_text(exc: Exception) -> str:
+    content = getattr(exc, "content", b"") or b""
+    if isinstance(content, bytes):
+        body = content.decode("utf-8", "replace")
+    else:
+        body = str(content)
+    return f"{body} {exc}"
+
+
+def translate_gmail_error(exc: Exception) -> Exception:
+    """Turn a Google client error into a retry, a reconnect, or a short message."""
+    if isinstance(exc, (RetryableError, MessageGone, NeedsReconnect)):
+        return exc
+    status = getattr(getattr(exc, "resp", None), "status", None)
+    if status is None:
+        status = getattr(exc, "status", None)
+    text = _error_text(exc)
+    compact = re.sub(r"[^a-z0-9]+", "", text.lower())
+    if status == 403 and ("daily" in text.lower() or "perday" in compact):
+        limited = Exception(_DAILY_LIMIT_MESSAGE)
+        setattr(limited, "status", 403)
+        return limited
+    permission = status == 403 and any(
+        marker in compact for marker in ("insufficient", "accessnotconfigured", "domainpolicy")
+    )
+    if permission:
+        return NeedsReconnect(GMAIL_ACCESS_REQUIRED)
+    rate_limited = status in (403, 429, 500, 503)
+    if rate_limited:
+        return RetryableError(int(status or 429), _RATE_LIMIT_MESSAGE)
+    if status is not None:
+        wrapped = Exception(f"Gmail API returned status {status}")
+        setattr(wrapped, "status", int(status))
+        return wrapped
+    return exc
+
+
+def raise_if_batch_failed(failures: list[Exception], found: int, requested: int) -> None:
+    """Retry a batch that Gmail refused. Do not treat a refused batch as zero bytes."""
+    if not failures:
+        return
+    translated = [translate_gmail_error(item) for item in failures]
+    retryable = next((item for item in translated if isinstance(item, RetryableError)), None)
+    if retryable is not None and found < requested:
+        raise retryable
+    if found == 0:
+        raise translated[0]
 
 
 class GoogleGmailService:
@@ -19,10 +74,12 @@ class GoogleGmailService:
         credentials = Credentials(token=access_token)
         self._gmail = build("gmail", "v1", credentials=credentials, cache_discovery=False)
         self._drive = build("drive", "v3", credentials=credentials, cache_discovery=False)
-        self._sleep = sleep
+        self._sleep = sleep or time.sleep
+        self._pacer = QuotaPacer(sleep=self._sleep)
 
     def list_messages(self, query: str, page_token: str | None, max_results: int) -> dict:
         def call():
+            self._pacer.wait(5)
             try:
                 request = self._gmail.users().messages().list(
                     userId="me",
@@ -34,7 +91,7 @@ class GoogleGmailService:
             except Exception as exc:
                 raise self._translate(exc) from exc
 
-        return with_retry(call, sleep=self._sleep)
+        return with_retry(call, sleep=self._sleep, attempts=6)
 
     def get_messages(
         self,
@@ -48,32 +105,42 @@ class GoogleGmailService:
         if not ordered:
             return []
 
-        def call():
-            found: dict[str, dict] = {}
+        found: dict[str, dict] = {}
+
+        def one_chunk(chunk: list[str]) -> None:
+            self._pacer.wait(5 * len(chunk))
+            batch = self._gmail.new_batch_http_request()
+            failures: list[Exception] = []
+            found_now: dict[str, dict] = {}
+
+            def callback(request_id, response, exception):
+                if exception is not None:
+                    failures.append(exception)
+                    return
+                if not response:
+                    return
+                found_now[str(response.get("id") or request_id)] = response
+
             try:
-                for start in range(0, len(ordered), 50):
-                    chunk = ordered[start : start + 50]
-                    batch = self._gmail.new_batch_http_request()
-
-                    def callback(request_id, response, exception):
-                        if exception is not None or not response:
-                            return
-                        found[str(response.get("id") or request_id)] = response
-
-                    for message_id in chunk:
-                        kwargs = {"userId": "me", "id": message_id, "format": message_format}
-                        if message_format == "metadata" and metadata_headers:
-                            kwargs["metadataHeaders"] = metadata_headers
-                        batch.add(self._gmail.users().messages().get(**kwargs), callback=callback, request_id=message_id)
-                    batch.execute()
+                for message_id in chunk:
+                    kwargs = {"userId": "me", "id": message_id, "format": message_format}
+                    if message_format == "metadata" and metadata_headers:
+                        kwargs["metadataHeaders"] = metadata_headers
+                    batch.add(self._gmail.users().messages().get(**kwargs), callback=callback, request_id=message_id)
+                batch.execute()
             except Exception as exc:
                 raise self._translate(exc) from exc
-            return [found[message_id] for message_id in ordered if message_id in found]
+            raise_if_batch_failed(failures, len(found_now), len(chunk))
+            found.update(found_now)
 
-        return with_retry(call, sleep=self._sleep)
+        for start in range(0, len(ordered), 50):
+            chunk = ordered[start : start + 50]
+            with_retry(lambda chunk=chunk: one_chunk(chunk), sleep=self._sleep, attempts=6)
+        return [found[message_id] for message_id in ordered if message_id in found]
 
     def get_message(self, message_id: str) -> dict:
         def call():
+            self._pacer.wait(5)
             try:
                 return (
                     self._gmail.users()
@@ -107,12 +174,43 @@ class GoogleGmailService:
 
     def trash_message(self, message_id: str) -> dict:
         def call():
+            self._pacer.wait(5)
             try:
                 return self._gmail.users().messages().trash(userId="me", id=message_id).execute()
             except Exception as exc:
                 raise self._translate(exc) from exc
 
         return with_retry(call, sleep=self._sleep)
+
+    def batch_modify(self, message_ids: list[str], *, add_labels: list[str], remove_labels: list[str]) -> dict:
+        """Apply label changes to many messages. Used to move a folder to Trash."""
+        ids = [str(item) for item in message_ids if item]
+        if not ids:
+            return {}
+
+        def call():
+            try:
+                result = {}
+                for start in range(0, len(ids), 1000):
+                    self._pacer.wait(50)
+                    result = (
+                        self._gmail.users()
+                        .messages()
+                        .batchModify(
+                            userId="me",
+                            body={
+                                "ids": ids[start : start + 1000],
+                                "addLabelIds": list(add_labels),
+                                "removeLabelIds": list(remove_labels),
+                            },
+                        )
+                        .execute()
+                    )
+            except Exception as exc:
+                raise self._translate(exc) from exc
+            return result if isinstance(result, dict) else {}
+
+        return with_retry(call, sleep=self._sleep, attempts=6)
 
     def message_labels(self, message_id: str) -> dict:
         """Read the current id and labels. A 404 means Gmail has already removed the message."""
@@ -135,6 +233,7 @@ class GoogleGmailService:
         """Permanently delete one message, including its attachments. It does not go to Trash."""
 
         def call():
+            self._pacer.wait(10)
             try:
                 result = self._gmail.users().messages().delete(userId="me", id=message_id).execute()
             except Exception as exc:
@@ -151,7 +250,9 @@ class GoogleGmailService:
 
         def call():
             try:
+                result = {}
                 for start in range(0, len(ids), 1000):
+                    self._pacer.wait(50)
                     result = (
                         self._gmail.users()
                         .messages()
@@ -177,6 +278,7 @@ class GoogleGmailService:
         """Mailbox size plus per-label message totals. No message bodies are downloaded."""
 
         def call():
+            self._pacer.wait(5)
             try:
                 listed = self._gmail.users().labels().list(userId="me").execute()
                 profile = self._gmail.users().getProfile(userId="me").execute()
@@ -186,16 +288,22 @@ class GoogleGmailService:
                     if label_id in {"INBOX", "TRASH", "SPAM", "UNREAD", "STARRED", "IMPORTANT"} or label_id.startswith("CATEGORY_"):
                         label_ids.append(label_id)
                 found: dict[str, dict] = {}
+                failures: list[Exception] = []
 
                 def callback(request_id, response, exception):
-                    if exception is None and response:
+                    if exception is not None:
+                        failures.append(exception)
+                        return
+                    if response:
                         found[str(request_id)] = response
 
                 if label_ids:
+                    self._pacer.wait(len(label_ids))
                     batch = self._gmail.new_batch_http_request(callback=callback)
                     for label_id in label_ids:
                         batch.add(self._gmail.users().labels().get(userId="me", id=label_id), request_id=label_id)
                     batch.execute()
+                    raise_if_batch_failed(failures, len(found), len(label_ids))
                 return {"profile": profile, "labels": found}
             except Exception as exc:
                 raise self._translate(exc) from exc
@@ -237,17 +345,13 @@ class GoogleGmailService:
         status = getattr(getattr(exc, "resp", None), "status", None)
         if status == 404:
             return MessageGone("That message is already gone from Gmail.")
+        translated = translate_gmail_error(exc)
+        if isinstance(translated, RetryableError):
+            return translated
         if status == 403:
             return NeedsReconnect(PERMANENT_DELETE_REQUIRED)
-        return GoogleGmailService._translate(exc)
+        return translated
 
     @staticmethod
     def _translate(exc: Exception) -> Exception:
-        status = getattr(getattr(exc, "resp", None), "status", None)
-        if status in (429, 500, 503):
-            return RetryableError(int(status), str(exc))
-        if status is not None:
-            wrapped = Exception(f"Gmail API returned status {status}")
-            setattr(wrapped, "status", int(status))
-            return wrapped
-        return exc
+        return translate_gmail_error(exc)

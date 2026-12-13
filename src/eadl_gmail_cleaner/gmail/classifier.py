@@ -135,6 +135,7 @@ def overview_from_labels(profile: dict, labels: dict) -> dict:
     total = int((profile or {}).get("messagesTotal") or 0)
     unread = int((labels.get("UNREAD") or {}).get("messagesTotal") or 0)
     read = max(total - unread, 0)
+    inbox_count = int((labels.get("INBOX") or {}).get("messagesTotal") or 0)
     return {
         "scanned": total,
         "sizes_measured": False,
@@ -144,6 +145,7 @@ def overview_from_labels(profile: dict, labels: dict) -> dict:
             "unread": {"count": unread, "bytes": None},
             "read": {"count": read, "bytes": None},
         },
+        "inbox": {"count": inbox_count, "bytes": None},
         "errors": [],
         "note": (
             f"This mailbox has {total:,} messages. "
