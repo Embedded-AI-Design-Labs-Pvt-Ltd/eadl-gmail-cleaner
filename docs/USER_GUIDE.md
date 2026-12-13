@@ -22,7 +22,11 @@ The Accounts screen can add, switch, reconnect, or remove an account. The limit 
 
 ## Scan
 
-Scanner reads message metadata and groups each message into one category: Trash, Spam, Purchases, Forums, Social, Updates, Promotions, or Primary. Deeper scan lists message ids and sizes one page at a time. Select rows and choose Clean selected to review them before anything moves to Trash. Age, unread state, size, and duplicates are shown as separate filters because one message can match more than one of those. The savings figure counts spam, promotions, social, and forums messages that are not starred and not marked important. Large mail is not cleaned just because it is large.
+Choose **Scan active account**. The bar moves from 0% to 100%. At 100% the scanner shows each folder's message count, its size, and a **Size impact** column. A minus is how much smaller that folder is than the previous scan. The line above the tables states the Google storage change when a previous storage reading exists.
+
+Scanner groups mail into Trash, Spam, Purchases, Forums, Social, Updates, Promotions, and Primary, and it also lists Inbox, Drafts, Sent, Important, Starred, Scheduled, All Mail, and folders you created. Deeper scan lists message ids and sizes one page at a time. Age, unread state, size, and duplicates are shown as separate filters because one message can match more than one of those. Large mail is not cleaned just because it is large.
+
+On 13 December 2026 one mailbox went from 8.3 GB to 1.88 GB of 16.1 GB after its folder contents were erased. That is about 6.4 GB less storage in use, and the message count stored at the end was 0. Folder rows overlap, so they are not added together. The 6.4 GB figure is the Google storage change.
 
 On Large emails:
 
@@ -32,9 +36,17 @@ On Large emails:
 
 ## Review and cleanup
 
+To erase one folder, choose it and choose **Permanently delete**. **Erase listed folders** does the same for Inbox, Drafts, Sent, Trash, Important, Spam, Starred, Scheduled, All Mail, the scanned folders, and folders you created. Yes removes the messages. The folder stays, and its size becomes 0 when that folder reaches 100%. The messages do not go to Trash and cannot be restored. No leaves them where they are. Scan again after that. At 100% the size impact is the updated report.
+
+Messages that remain can be ticked after **Scan folder**. **Select all** ticks that page.
+
+- **Delete selected** erases only the ticked messages. They do not go to Trash.
+- **Move selected to Trash** moves only those messages. Gmail can restore Trash for about 30 days.
+- **Move selected to this computer** saves those messages on this computer and removes the Gmail copy.
+
 Large emails and attachments start unchecked. Cleanup shows a count and size, then asks you to choose Yes or No. Yes moves the selected messages to Gmail Trash. If you asked for an archive first, Trash is blocked until that archive is stored and its checksum matches.
 
-Open Trash on the Cleanup page to permanently delete mail that is already in Trash. That button asks Yes or No. Yes deletes the selected Trash messages forever. No leaves them in Trash. Move to Trash does not do this.
+Open Trash on the Cleanup page to permanently delete mail that is already in Trash. That button asks Yes or No. Yes deletes the selected Trash messages forever. No leaves them in Trash. Move to Trash does not do this. One click still does not erase starred, important, primary, purchases, or updates.
 
 ## Archive and restore
 

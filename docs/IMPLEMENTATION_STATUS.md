@@ -17,7 +17,14 @@ The workspace was empty when this version was built. There was no earlier Gmail 
 - A Windows folder build at `dist/EADL Gmail Cleaner/`. The executable launched and stayed running in a local smoke test. It is not Authenticode-signed
 - Inno Setup 6.7.3 is installed with the preprocessor plugin. The compiled installer is `dist/EADL-Gmail-Cleaner-2.0.0-Setup.exe`
 
-## Not operational yet
+## Usage recorded
+
+On 13 December 2026 one connected mailbox was scanned at 180,305 messages, with Google storage shown as 8.3 GB of 16.1 GB and an inbox of about 8.57 GB. After the folder contents were erased, the app stored 0 messages and 1.88 GB of 16.1 GB still in use (1,879,580,447 of 16,106,127,360 bytes). The advantage is about 6.4 GB less Google storage in use. The folders were kept. The remaining 1.88 GB is other data in the Google account, not mail left in those folders.
+
+## Still to do
+
+- Rebuild and sign the Windows installer so a new download includes the folder-erase progress, the scan percent, and the size-impact report. The installer in `dist` is the earlier 2.1.0 build
+- Run a fresh scan after an erase so every category row, including Primary, is rewritten from Gmail instead of an older estimate
 
 - Google has not verified an EADL OAuth client as part of this repository
 - No production bucket, database, or payment provider is connected
