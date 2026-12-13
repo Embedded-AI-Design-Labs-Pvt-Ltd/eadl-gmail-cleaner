@@ -336,13 +336,6 @@ class MainWindow(QMainWindow):
         scroller.setWidget(nav_host)
         scroller.viewport().setStyleSheet("background: #0B1F33;")
         side.addWidget(scroller, stretch=1)
-        rights = QLabel("<br>".join(copyright_lines()))
-        rights.setTextFormat(Qt.TextFormat.RichText)
-        rights.setAlignment(Qt.AlignmentFlag.AlignLeft | Qt.AlignmentFlag.AlignTop)
-        rights.setStyleSheet(
-            "QLabel { color: #D5DEE8; background: transparent; font-size: 12px; padding: 8px 12px 12px 12px; }"
-        )
-        side.addWidget(rights)
         row.addWidget(sidebar)
         self.feature_stack = QStackedWidget()
         row.addWidget(self.feature_stack, stretch=1)
